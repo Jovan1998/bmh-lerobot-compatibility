@@ -116,7 +116,7 @@ def main(argv: list[str] | None = None) -> None:
     """CLI entry: play, hold, release on stdin / SIGTERM; errors end as one `ERROR` line."""
     parser = argparse.ArgumentParser(
         prog="bmh-replay-motion",
-        description="Play a fixed recording on both BMH-101 follower arms, then hold the last pose",
+        description="Play a fixed recording on both Handsome Jovis follower arms, then hold the last pose",
     )
     parser.add_argument(
         "--left_port", required=True, help="USB serial port of the left arm (carries the head)"

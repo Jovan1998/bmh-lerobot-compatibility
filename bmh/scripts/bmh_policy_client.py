@@ -287,7 +287,7 @@ class BiSoBimanualAdapter:
                 f"  This robot expects: {self.state_keys}\n"
                 f"  Server reports:     {server_state_keys}\n"
                 "Retrain the model on data recorded with this robot layout (e.g. the "
-                "7-DoF + head BMH-101 needs a `left_head` group), or run the client on "
+                "7-DoF + head Handsome Jovis needs a `left_head` group), or run the client on "
                 "the robot the model was trained for."
             )
 

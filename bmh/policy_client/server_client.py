@@ -165,11 +165,11 @@ class PolicyClient(BasePolicy):
     def check_observation(self, observation: dict[str, Any]) -> None:
         raise NotImplementedError(
             "check_observation is not implemented. "
-            "Use `strict=False` (the default for the BMH client) or override in a subclass."
+            "Use `strict=False` (the default for the Handsome Minds client) or override in a subclass."
         )
 
     def check_action(self, action: dict[str, Any]) -> None:
         raise NotImplementedError(
             "check_action is not implemented. "
-            "Use `strict=False` (the default for the BMH client) or override in a subclass."
+            "Use `strict=False` (the default for the Handsome Minds client) or override in a subclass."
         )
