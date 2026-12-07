@@ -74,7 +74,9 @@ def connect_bus(arm) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Print the present pose of both BMH-101 follower arms")
+    parser = argparse.ArgumentParser(
+        description="Print the present pose of both Handsome Jovis follower arms"
+    )
     parser.add_argument(
         "--left_port", required=True, help="USB serial port of the left arm (carries the head)"
     )

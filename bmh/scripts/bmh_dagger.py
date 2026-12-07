@@ -966,7 +966,7 @@ def main(argv: list[str] | None = None) -> None:
     """Entry point of `bmh-dagger`."""
     parser = argparse.ArgumentParser(
         prog="bmh-dagger",
-        description="DAgger recording session on the BMH-101, driven by JSON commands on stdin.",
+        description="DAgger recording session on the Handsome Jovis, driven by JSON commands on stdin.",
     )
     parser.add_argument("--config", required=True, type=Path, help="Path to the DaggerConfig JSON file")
     args = parser.parse_args(argv)
