@@ -57,6 +57,8 @@ class OpenCVCameraConfig(CameraConfig):
         preview_fps: BMH. Maximum preview snapshots per second. Defaults to 3.
         preview_width: BMH. Preview width in pixels (aspect kept). Defaults to 320.
         preview_quality: BMH. Preview JPEG quality 1–100. Defaults to 60.
+        preview_on_demand: BMH. If true, snapshots are written only while the marker file
+                      `preview_path + '.want'` was modified in the last 3 s. Defaults to False (always on).
 
     Note:
         - Only 3-channel color output (RGB/BGR) is currently supported.
@@ -70,12 +72,13 @@ class OpenCVCameraConfig(CameraConfig):
     warmup_s: int = 1
     fourcc: str | None = None
     backend: Cv2Backends = Cv2Backends.ANY
-    # BMH: optional low-rate JPEG preview written to a file (tmpfs) so an external
+    # BMH: optional JPEG preview written to a file (tmpfs) so an external
     # process can show a live view without opening the device a second time.
     preview_path: str | None = None
     preview_fps: float = 3.0
     preview_width: int = 320
     preview_quality: int = 60
+    preview_on_demand: bool = False
 
     def __post_init__(self) -> None:
         self.color_mode = ColorMode(self.color_mode)

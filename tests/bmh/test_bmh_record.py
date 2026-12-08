@@ -33,7 +33,10 @@ CONFIG = {
                     "fourcc": "MJPG",
                     "warmup_s": 2,
                     "preview_path": "/dev/shm/bmh-101/preview-front.jpg",
-                    "preview_fps": 3,
+                    "preview_fps": 30,
+                    "preview_width": 640,
+                    "preview_quality": 80,
+                    "preview_on_demand": True,
                 },
                 "left_wrist": {"type": "opencv", "index_or_path": 4, "width": 640, "height": 480, "fps": 30},
             },
@@ -104,6 +107,8 @@ def test_load_record_config_decodes_registry_types(config_path):
     assert isinstance(front, OpenCVCameraConfig)
     assert (front.width, front.height, front.warmup_s, front.fourcc) == (640, 360, 2, "MJPG")
     assert front.preview_path == "/dev/shm/bmh-101/preview-front.jpg"
+    assert (front.preview_fps, front.preview_width, front.preview_quality) == (30, 640, 80)
+    assert front.preview_on_demand is True
     assert set(cfg.robot.right_arm_config.cameras) == {"right_wrist"}
 
     assert isinstance(cfg.teleop, BiSONetworkLeaderConfig)

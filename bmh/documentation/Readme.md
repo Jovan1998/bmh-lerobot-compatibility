@@ -80,11 +80,21 @@ lerobot-record \
 ```
 
 > **Live preview while recording (BMH extra).** Every `opencv` camera entry also accepts optional
-> `preview_path`, `preview_fps` (default 3), `preview_width` (default 320) and `preview_quality`
-> (default 60). When `preview_path` is set, the camera's read thread writes a downscaled JPEG to that
-> path up to `preview_fps` times per second (atomic replace — put it on tmpfs such as `/dev/shm`) so
-> an external process can show a live view without opening the device a second time. The
-> controller-app sets `"preview_path": "/dev/shm/bmh-101/preview-front.jpg"` on the front camera.
+> `preview_path`, `preview_fps` (default 3), `preview_width` (default 320), `preview_quality`
+> (default 60) and `preview_on_demand` (default false). When `preview_path` is set, the camera's read
+> thread hands a frame up to `preview_fps` times per second to a worker thread, which downscales it
+> to `preview_width`, encodes a JPEG and writes it to that path (atomic replace — put it on tmpfs
+> such as `/dev/shm`), so an external process can show a live view without opening the device a
+> second time. The read thread never waits for the encode; if the worker falls behind, preview
+> frames are skipped, never recorded ones.
+>
+> With `preview_on_demand: true` the camera writes only while somebody watches: the reader keeps a
+> marker file `<preview_path>.want` fresh (rewrites it about once a second), and the writer encodes
+> only while that marker was modified in the last 3 s (checked at most 4 times a second). No marker
+> or a stale one means nothing is encoded. The writer never deletes the marker. The controller-app
+> sets on all three cameras, for recording and DAgger:
+> `"preview_path": "/dev/shm/bmh-101/preview-<front|left-wrist|right-wrist>.jpg"`, 30 fps, 640 px,
+> quality 80, `"preview_on_demand": true`. The Physical Agent's photo preview stays always on.
 > Implementation: `src/lerobot/cameras/preview.py`.
 
 ## Fast startup (BMH extras)
