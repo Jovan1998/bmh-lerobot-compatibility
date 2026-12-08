@@ -184,10 +184,14 @@ class FramePreviewWriter:
     def _run(self, stop: threading.Event) -> None:
         while True:
             self._wake.wait()
-            if stop.is_set():
-                return
             with self._lock:
                 self._wake.clear()
+                # Checked after the clear: ``close()`` sets ``stop`` and then ``_wake`` outside the
+                # lock, so either this sees ``stop`` or ``_wake`` is set again for the next wait.
+                if stop.is_set():
+                    if self._pending is not None:
+                        self._wake.set()  # a frame for the worker that replaced this one
+                    return
                 frame, self._pending = self._pending, None
             if frame is not None:
                 self._write(frame)

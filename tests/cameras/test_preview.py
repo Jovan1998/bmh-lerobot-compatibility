@@ -214,6 +214,37 @@ def test_close_stops_the_worker_removes_the_file_and_recreates_dir_on_next_write
     assert writer._thread is not None and writer._thread is not worker
 
 
+def test_close_landing_between_wake_up_and_lock_still_stops_the_worker(tmp_path):
+    """close() that runs completely after the worker woke up, but before it took the lock.
+
+    The worker then clears the wake-up event under the lock; that must not swallow the stop.
+    """
+    writer = FramePreviewWriter(str(tmp_path / "preview.jpg"), fps=3, width=64, quality=60)
+    stop = threading.Event()
+    real_lock = writer._lock
+    raced = False
+
+    class _CloseBeforeFirstAcquire:
+        def __enter__(self):
+            nonlocal raced
+            if not raced:
+                raced = True
+                stop.set()  # what close() does, outside the lock
+                writer._wake.set()
+            return real_lock.__enter__()
+
+        def __exit__(self, *exc):
+            return real_lock.__exit__(*exc)
+
+    writer._lock = _CloseBeforeFirstAcquire()  # type: ignore[assignment]
+    writer._wake.set()  # the read thread's last hand-over woke the worker
+    worker = threading.Thread(target=writer._run, args=(stop,), daemon=True)
+    worker.start()
+    worker.join(timeout=1.0)
+
+    assert not worker.is_alive()
+
+
 def test_close_leaves_the_marker_to_the_reader(tmp_path, clock, writers):
     path = tmp_path / "preview.jpg"
     writer = writers(str(path), fps=3, width=64, quality=60, on_demand=True)
