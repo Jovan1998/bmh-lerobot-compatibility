@@ -121,7 +121,7 @@ class OpenCVCamera(Camera):
         self.rotation: int | None = get_cv2_rotation(config.rotation)
         self.backend: int = config.backend
 
-        # BMH: optional low-rate JPEG preview tapped from the read thread (see FramePreviewWriter).
+        # BMH: optional JPEG preview tapped from the read thread (see FramePreviewWriter).
         self._preview: FramePreviewWriter | None = (
             FramePreviewWriter(
                 path=config.preview_path,
@@ -129,6 +129,7 @@ class OpenCVCamera(Camera):
                 width=config.preview_width,
                 quality=config.preview_quality,
                 rotation=self.rotation,
+                on_demand=config.preview_on_demand,
             )
             if config.preview_path
             else None
@@ -491,8 +492,8 @@ class OpenCVCamera(Camera):
             try:
                 raw_frame = self._read_from_hardware()
                 if self._preview is not None:
-                    # Raw frame is BGR straight from OpenCV — what imencode expects. Rate-limited
-                    # inside, so this is a single perf_counter comparison on most frames.
+                    # Raw frame is BGR straight from OpenCV — what imencode expects. Only a hand-over:
+                    # the JPEG is encoded on the writer's own thread, never here.
                     self._preview.maybe_write(raw_frame)
                 processed_frame = self._postprocess_image(raw_frame)
                 capture_time = time.perf_counter()
