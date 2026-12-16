@@ -43,7 +43,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from lerobot.motors import SerialMotorsBus
@@ -51,9 +51,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# What a warning is about. Each kind has its own limit, so that a failed telemetry read does not
+# hide the position read retried right after it, whose tries and milliseconds are the point.
+_WarningKind = Literal["position", "telemetry"]
+
 # The first pause between two tries; each next one is twice as long.
 _FIRST_PAUSE_S = 0.010
-# No more than one warning line per arm in this time; the others are counted.
+# No more than one warning line per arm and kind in this time; the others are counted.
 _WARNING_INTERVAL_S = 1.0
 # The temperature moves slowly: one read per this many seconds.
 _TEMPERATURE_INTERVAL_S = 30.0
@@ -149,8 +153,8 @@ class BusHealth:
         self._celsius = {}
         self._celsius_at: float | None = None
         self._sample_due_at = now + self._period_s
-        self._warned_at: float | None = None
-        self._warnings_skipped = 0
+        self._warned_at: dict[_WarningKind, float] = {}
+        self._warnings_skipped: dict[_WarningKind, int] = {}
         self._dumped_at: float | None = None
         self._start_summary(now)
 
@@ -178,6 +182,7 @@ class BusHealth:
             now = self._clock()
             self._warn(
                 now,
+                "position",
                 f"position read answered on try {read.tries} after {read.seconds * 1e3:.0f} ms "
                 f"({_reason(read.error)})",
             )
@@ -260,7 +265,7 @@ class BusHealth:
                 self._celsius_at = now
         except Exception as e:  # noqa: BLE001 - whatever the bus raises, the robot goes on
             self._failed_telemetry_reads += 1
-            self._warn(now, f"telemetry read failed ({_reason(e)})")
+            self._warn(now, "telemetry", f"telemetry read failed ({_reason(e)})")
             return False
 
         sample = _Sample(
@@ -285,14 +290,16 @@ class BusHealth:
     def _motor(self, name: str) -> str:
         return f"{name}({self._bus.motors[name].id})"
 
-    def _warn(self, now: float, message: str) -> None:
-        if self._warned_at is not None and now - self._warned_at < _WARNING_INTERVAL_S:
-            self._warnings_skipped += 1
+    def _warn(self, now: float, kind: _WarningKind, message: str) -> None:
+        """Log a warning, at most one per `kind` and interval; the skipped ones are counted per kind."""
+        warned_at = self._warned_at.get(kind)
+        if warned_at is not None and now - warned_at < _WARNING_INTERVAL_S:
+            self._warnings_skipped[kind] = self._warnings_skipped.get(kind, 0) + 1
             return
-        skipped = f" [{self._warnings_skipped} more like it not logged]" if self._warnings_skipped else ""
-        logger.warning("%s: %s%s", self._label, message, skipped)
-        self._warned_at = now
-        self._warnings_skipped = 0
+        skipped = self._warnings_skipped.pop(kind, 0)
+        suffix = f" [{skipped} more like it not logged]" if skipped else ""
+        logger.warning("%s: %s%s", self._label, message, suffix)
+        self._warned_at[kind] = now
 
     def _dump(self, now: float, *, fresh: bool = True) -> None:
         """Write the buffer to the log, at most once per window. `fresh` adds a sample of right now."""

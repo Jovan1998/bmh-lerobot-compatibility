@@ -197,6 +197,34 @@ def test_warnings_are_limited_to_one_per_second(bus, clock, caplog):
     assert warnings[1].endswith("[3 more like it not logged]")
 
 
+def test_a_failed_telemetry_read_does_not_hide_the_retried_position_read(bus, clock, caplog):
+    """A glitch often hits a telemetry read first; the position read right after it must still be
+    logged with its tries and milliseconds, and each kind counts only its own skipped lines."""
+    health = _health(bus, clock)
+    clock.now += 1.0
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        bus.failures["Present_Voltage"] = 1
+        health.sample()
+        clock.now += 0.033  # the next tick meets the rest of the glitch
+        bus.failures["Present_Position"] = 1
+        health.read_positions()
+        clock.now += 0.1
+        bus.failures["Present_Position"] = 1
+        health.read_positions()  # a second position line within the second: counted
+        clock.now += 1.0
+        bus.failures["Present_Voltage"] = 1
+        health.sample()
+        bus.failures["Present_Position"] = 1
+        health.read_positions()
+
+    # The flight recorder's dump lines carry no colon after the label.
+    lines = [m for m in _messages(caplog, logging.WARNING) if m.startswith("so_follower_right: ")]
+    telemetry = "so_follower_right: telemetry read failed (motor 6: Parsing error)"
+    position = "so_follower_right: position read answered on try 2 after 0 ms (motor 6: Parsing error)"
+    assert lines == [telemetry, position, telemetry, f"{position} [1 more like it not logged]"]
+
+
 # --- flight recorder ---------------------------------------------------------------------
 
 
