@@ -13,6 +13,7 @@ from bmh.dagger.protocol import (
     Assist,
     Attempt,
     Cancel,
+    Correction,
     Discard,
     Eof,
     Finish,
@@ -32,6 +33,7 @@ from bmh.dagger.protocol import (
     format_ack,
     format_align,
     format_attempt,
+    format_correction,
     format_last_attempt,
     format_status,
     parse_command,
@@ -335,3 +337,96 @@ def test_stdin_reader_delivers_lines_in_order_then_eof():
     assert items[2] == Step(2, 3)
     assert items[3] == Eof()
     assert reader.drain() == []
+
+
+# --------------------------------------------------------------------------- correction policy
+
+
+@pytest.mark.parametrize("mode", ["baseline", "practice", "evaluate"])
+def test_an_attempt_carries_its_correction_mode(mode):
+    assert parse_command(_line(id=16, cmd="attempt", task="fold", mode=mode)).mode == mode
+
+
+def test_an_attempt_without_a_mode_is_a_baseline():
+    assert parse_command(_line(id=16, cmd="attempt", task="fold")) == Attempt(16, "fold", None, "baseline")
+
+
+@pytest.mark.parametrize("mode", ["explore", "", None, 1])
+def test_an_unknown_mode_is_refused(mode):
+    with pytest.raises(ValueError, match="'mode' must be one of"):
+        parse_command(_line(id=16, cmd="attempt", task="fold", mode=mode))
+
+
+def test_the_correction_command():
+    assert parse_command(
+        _line(id=21, cmd="correction", points=2, bound=5.0, step=0.75, reset=False)
+    ) == Correction(21, 2, 5.0, 0.75, False)
+    assert parse_command(_line(id=21, cmd="correction", points=1, bound=8, step=1.5)) == Correction(
+        21, 1, 8.0, 1.5, False
+    )
+    assert parse_command(_line(id=21, cmd="correction", points=1, bound=1, step=0.25, reset=True)).reset
+
+
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        ({"points": 3, "bound": 5, "step": 1}, "'points' must be 1 or 2"),
+        ({"points": True, "bound": 5, "step": 1}, "'points' must be 1 or 2"),
+        ({"points": 1, "bound": 0.5, "step": 1}, "'bound' must be in [1, 8]"),
+        ({"points": 1, "bound": 9, "step": 1}, "'bound' must be in [1, 8]"),
+        ({"points": 1, "bound": 5, "step": 2}, "'step' must be in [0.25, 1.5]"),
+        ({"points": 1, "bound": "5", "step": 1}, "'bound' must be a number"),
+        ({"points": 1, "bound": 5}, "'step' must be a number"),
+        ({"points": 1, "bound": 5, "step": 1, "reset": "yes"}, "'reset' must be a boolean"),
+    ],
+)
+def test_correction_settings_out_of_range_are_refused(fields, error):
+    with pytest.raises(ValueError) as e:
+        parse_command(_line(id=21, cmd="correction", **fields))
+    assert error in str(e.value)
+
+
+def test_the_correction_status_object():
+    pod = {
+        "v": 1,
+        "state": "learning",
+        "writable": True,
+        "attempts": 12,
+        "updates": 340,
+        "buffer_rows": 5120,
+        "last_learning": {"updates": 84, "seconds": 0.9},
+        "points": 1,
+        "bounds": {"max": 5.0, "step": 0.75},
+        "loop": None,
+    }
+    assert format_correction(pod, applied_max=0.4234, at_limit_pct=12, seq=88) == {
+        "state": "learning",
+        "writable": True,
+        "attempts": 12,
+        "updates": 340,
+        "buffer_rows": 5120,
+        "last_learning": {"updates": 84, "seconds": 0.9},
+        "applied_max": 0.42,
+        "at_limit_pct": 12,
+        "seq": 88,
+        "points": 1,
+        "bound": 5.0,
+        "step": 0.75,
+    }
+    off = format_correction(
+        {"state": "unreachable", "error": "no answer", "refused": "x"}, applied_max=0, at_limit_pct=0, seq=0
+    )
+    assert (off["state"], off["writable"], off["bound"], off["error"], off["refused"]) == (
+        "unreachable",
+        False,
+        None,
+        "no answer",
+        "x",
+    )
+
+
+def test_the_status_line_ends_with_the_correction():
+    line = format_status("paused", "ready", 1, 0, 0, correction={"state": None})
+    payload = json.loads(line[len(STATUS_PREFIX) :])
+    assert list(payload)[-1] == "correction" and payload["correction"] == {"state": None}
+    assert "correction" not in json.loads(format_status("paused", "ready", 1, 0, 0)[len(STATUS_PREFIX) :])

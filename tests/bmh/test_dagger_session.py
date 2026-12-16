@@ -179,6 +179,8 @@ class _Runner:
         self.fires = 0
         self.fail_at: int | None = None
         self.stall = False
+        self.swaps = 0
+        self.swap_info: dict | None = None
 
     def period_s(self) -> float:
         return self.settings.period_s(30)
@@ -221,6 +223,8 @@ class _Rig:
         leader: _Leader | None = None,
         with_leader: bool = True,
         session_id: str | None = "5e5510a1",
+        channel=None,
+        runner: "_Runner | None" = None,
         **cfg,
     ):
         self.root = tmp_path / "recording-staging"
@@ -244,7 +248,8 @@ class _Rig:
         self.robot = _Robot()
         # No leader: a practice session.
         self.leader = (leader if leader is not None else _Leader()) if with_leader else None
-        self.runner = _Runner()
+        self.runner = runner if runner is not None else _Runner()
+        self.channel = channel
         self.dataset = open_dataset(self.cfg.dataset, self.robot)
         self.recorder = TakeRecorder(self.dataset)
         self.lines: list[str] = []
@@ -266,6 +271,7 @@ class _Rig:
             stiffen=self._stiffen,
             stop_requested=lambda: self.stop,
             session_id=session_id,
+            channel=channel,
         )
         self.session.start(dict(START), self.now)
 
@@ -1696,12 +1702,23 @@ def _run(
         emit=lines.append,
         stop_requested=lambda: stop_after is not None and script.ticks >= stop_after,
         policy_connect=lambda target: SimpleNamespace(close=lambda: None),
+        correction_connect=lambda endpoint, timeout_ms: _OldPod(),
         clock=script.clock,
         sleep=script.sleep,
     )
     stream.lines.put(None)  # release the reader thread if it is still waiting
     meta = LeRobotDatasetMetadata("local/dagger-test", root=tmp_path / "recording-staging")
     return code, lines, leader, meta
+
+
+class _OldPod:
+    """The correction channel's client against a pod from before BMHAPP-32."""
+
+    def call_endpoint(self, endpoint, data=None, requires_input=True):
+        raise RuntimeError(f"Server error: Unknown endpoint: {endpoint}")
+
+    def close(self) -> None:
+        pass
 
 
 def test_eof_finalizes_and_disconnects(tmp_path):
@@ -1815,3 +1832,290 @@ def test_a_failed_connect_reports_the_error_and_leaves_nothing_connected(tmp_pat
     assert code == 1
     assert lines == ["ERROR ConnectionError: Timeout waiting for leader host"]
     assert not robot.is_connected and robot.disconnected == 1
+
+
+# --------------------------------------------------------------------------- correction policy
+
+PAN = "left_shoulder_pan.pos"
+HEAD_PAN = "left_head_pan.pos"
+GRIP = "right_gripper.pos"
+
+
+class _FakeChannel:
+    """`CorrectionChannel` stand-in: a settable pod state, the calls it was asked for."""
+
+    def __init__(self, state: str | None = "ready", bound: float = 5.0):
+        self.state = state
+        self.bound = bound
+        self.endpoints: list[tuple] = []
+        self.ends: list[tuple] = []
+        self.configs: list[tuple] = []
+        self.cleared = 0
+        self.refused: str | None = None
+
+    def set_endpoint(self, host, port, token, prompt) -> None:
+        self.endpoints.append((host, port, token, prompt))
+
+    def attempt_end(self, attempt_id, outcome, loop) -> None:
+        self.ends.append((attempt_id, outcome, loop))
+
+    def configure(self, points, bound, step, reset) -> None:
+        self.configs.append((points, bound, step, reset))
+
+    def clear_refused(self) -> None:
+        self.cleared += 1
+        self.refused = None
+
+    def snapshot(self) -> dict:
+        out = {
+            "state": self.state,
+            "writable": True,
+            "attempts": 7,
+            "updates": 120,
+            "buffer_rows": 700,
+            "last_learning": {"updates": 84, "seconds": 0.9},
+            "points": 1,
+            "bounds": {"max": self.bound, "step": 0.75},
+            "loop": {"refetchAfter": 3},
+        }
+        if self.refused:
+            out["refused"] = self.refused
+        return out
+
+
+class _SwapRunner(_Runner):
+    """The scripted runner plus chunk swaps (`swap`) and the observations of fired requests."""
+
+    def __init__(self):
+        super().__init__()
+        self.requests: list[dict] = []
+
+    def swap(self, info: dict | None) -> None:
+        """The next tick swaps in a chunk carrying this `info`."""
+        self.swaps += 1
+        self.swap_info = info
+
+    def fire(self, get_observation) -> bool:
+        self.fires += 1
+        if self.active:
+            self.requests.append(get_observation())
+        return True
+
+
+def _plan(seq: int, *points: dict) -> dict:
+    return {"correction": {"v": 1, "seq": seq, "state": "ready", "points": list(points)}}
+
+
+def _correction_rig(tmp_path, state: str | None = "ready", **cfg) -> _Rig:
+    cfg.setdefault("correction_slew_per_tick", 10.0)
+    return _Rig(tmp_path, channel=_FakeChannel(state), runner=_SwapRunner(), **cfg)
+
+
+def test_the_offset_is_added_last_and_is_what_is_recorded(tmp_path):
+    rig = _correction_rig(tmp_path)
+    rig.attempt(1, mode="practice")
+    wrist = "right_wrist_roll.pos"
+    rig.runner.swap(_plan(5, {PAN: 1.5, wrist: -3.0}))  # refetch_after 3, one point: 3 ticks
+    rig.tick(4)
+    sent = rig.robot.sent[-4:]
+    base = [_pose(100.0 + n) for n in range(2, 6)]
+    assert [round(a[PAN] - b[PAN], 6) for a, b in zip(sent, base, strict=True)] == [0.5, 1.0, 1.5, 1.5]
+    assert [round(a[wrist] - b[wrist], 6) for a, b in zip(sent, base, strict=True)] == [
+        -1.0,
+        -2.0,
+        -3.0,
+        -3.0,
+    ]
+    assert all(a[GRIP] == b[GRIP] for a, b in zip(sent, base, strict=True))  # not in the plan: untouched
+    assert all(a[HEAD_PAN] == b[HEAD_PAN] for a, b in zip(sent, base, strict=True))  # never the head
+    assert rig.session.history.at(0) == sent[-1]  # the history holds what was sent
+    rig.do("pause")
+    assert rig.do("outcome", result="very_good")["ok"]
+    rig.tick()
+    rig.finalize()
+    frames = rig.frames()
+    pan = JOINTS.index(PAN)
+    assert [round(a[pan], 6) for a in frames["action"]][-4:] == [round(a[PAN], 6) for a in sent]
+
+
+def test_a_plan_is_adopted_only_on_its_swap_tick(tmp_path):
+    rig = _correction_rig(tmp_path)
+    rig.attempt(3, mode="practice")
+    assert all(a[PAN] == _pose(100.0 + n)[PAN] for a, n in zip(rig.robot.sent[-3:], range(1, 4), strict=True))
+    rig.runner.swap_info = _plan(9, {PAN: 3.0})  # info without a swap: ignored
+    rig.tick(2)
+    assert rig.session._applier.seq == 0 and rig.session._applier.applied[PAN] == 0.0
+    rig.runner.swap(_plan(9, {PAN: 3.0}))
+    rig.tick()
+    assert rig.session._applier.seq == 9 and rig.session._applier.applied[PAN] == 1.0
+
+
+def test_two_points_are_spaced_over_the_refetch_interval(tmp_path):
+    rig = _correction_rig(tmp_path)
+    rig.attempt(1, mode="practice")
+    rig.runner.apply_settings(LoopSettings(seq=1, action_horizon=8, refetch_after=4))
+    rig.runner.swap(_plan(2, {PAN: 1.0}, {PAN: -1.0}))
+    rig.tick(5)
+    offsets = [
+        round(a[PAN] - _pose(100.0 + n)[PAN], 6)
+        for a, n in zip(rig.robot.sent[-5:], range(2, 7), strict=True)
+    ]
+    assert offsets == [0.5, 1.0, 0.0, -1.0, -1.0]
+
+
+def test_pause_holds_the_last_sent_pose_exactly_and_resets_the_offset(tmp_path):
+    rig = _correction_rig(tmp_path)
+    rig.attempt(1, mode="practice")
+    rig.runner.swap(_plan(3, {PAN: 2.0}))
+    rig.tick(4)
+    last = rig.robot.sent[-1]
+    assert last[PAN] != _pose(105.0)[PAN]
+    rig.do("pause")
+    rig.tick(3)
+    assert rig.session.phase == "judging"
+    assert rig.robot.sent[-4:] == [last] * 4  # no motion after the pause
+    assert rig.session._applier.applied[PAN] == 0.0 and rig.session._applier.seq == 0
+
+
+def test_a_baseline_attempt_without_server_support_is_bit_identical(tmp_path):
+    plain = _Rig(tmp_path / "a")
+    plain.attempt(12)
+    unsupported = _correction_rig(tmp_path / "b", state="unsupported")
+    unsupported.attempt(12)
+    unsupported.runner.swap(None)  # a pod without corrections sends no plan
+    unsupported.tick(1)
+    unsupported.runner.swap(_plan(1, {PAN: 2.0}))  # and a baseline attempt applies none anyway
+    unsupported.tick(4)
+    plain.tick(5)
+    assert unsupported.robot.sent == plain.robot.sent
+    assert all(
+        a[k].hex() == b[k].hex()
+        for a, b in zip(unsupported.robot.sent, plain.robot.sent, strict=True)
+        for k in a
+    )
+    assert all("__bmh_correction__" not in obs for obs in unsupported.runner.requests)
+
+
+def test_the_block_goes_out_only_inside_an_attempt_and_with_a_correction(tmp_path):
+    rig = _correction_rig(tmp_path, state=None)  # no answer from the pod yet
+    rig.attempt(2, mode="baseline")
+    assert rig.runner.requests and all("__bmh_correction__" not in o for o in rig.runner.requests)
+    rig.do("pause")
+    rig.do("outcome", result="failure")
+    rig.tick()
+    rig.channel.state = "ready"
+    rig.runner.requests.clear()
+    rig.runner.swap(_plan(4, {PAN: 1.0}))
+    rig.attempt(3, mode="evaluate")
+    blocks = [o["__bmh_correction__"] for o in rig.runner.requests]
+    # The scripted runner plays at once, so the first request goes out after policy action 1.
+    assert blocks and blocks[0]["tick"] == 1 and blocks[0]["seq"] == 0  # the earlier swap was not adopted
+    last = blocks[-1]
+    assert (last["v"], last["attempt_id"], last["mode"]) == (1, "5e5510a1-2", "evaluate")
+    assert last["tick"] == 3 and set(last["offset"]) >= {PAN, GRIP} and HEAD_PAN not in last["offset"]
+    assert last["last_action"] == rig.robot.sent[-1]
+    # Running outside an attempt sends none.
+    rig.do("pause")
+    rig.do("outcome", result="success")
+    rig.tick()
+    rig.runner.requests.clear()
+    assert rig.do("run")["ok"]
+    rig.tick(3)
+    assert rig.runner.requests and all("__bmh_correction__" not in o for o in rig.runner.requests)
+
+
+def test_the_outcome_and_a_finish_mid_attempt_reach_the_pod(tmp_path):
+    rig = _correction_rig(tmp_path)
+    assert rig.do("policy", policy_host="pod", policy_port=5555, lang_instruction=TASK, api_token="t")["ok"]
+    assert rig.channel.endpoints == [("pod", 5555, "t", TASK)]
+    rig.attempt(4, mode="practice")
+    rig.do("pause")
+    rig.do("outcome", result="very_good")
+    loop = {
+        "speedPct": 100,
+        "actionHorizon": 8,
+        "refetchAfter": 3,
+        "blendFrames": 3,
+        "lookaheadFrames": 0,
+        "smoothingPct": 0,
+    }
+    assert rig.channel.ends == [(ATTEMPT_1, "very_good", loop)]
+    rig.tick()
+    rig.attempt(2, mode="baseline")
+    rig.cmd("finish")
+    assert rig.tick() is False
+    assert rig.channel.ends[-1] == ("5e5510a1-2", "discard", loop)
+
+
+@pytest.mark.parametrize(
+    ("state", "mode", "error"),
+    [
+        ("unsupported", "practice", "correction unavailable on this server"),
+        ("unreachable", "evaluate", "correction unavailable on this server"),
+        ("unavailable", "practice", "correction unavailable on this server"),
+        (None, "evaluate", "correction unavailable on this server"),
+        ("loading", "practice", "the correction is still loading"),
+        ("read_only", "practice", "another pod of yours is learning this correction; only evaluate here"),
+    ],
+)
+def test_practice_and_evaluate_need_a_correction(tmp_path, state, mode, error):
+    rig = _correction_rig(tmp_path, state=state)
+    assert rig.do("policy", policy_host="h", policy_port=5555, lang_instruction=TASK)["ok"]
+    assert rig.do("attempt", task=TASK, mode=mode)["error"] == error
+    assert rig.do("attempt", task=TASK, home=_pose(0.0), mode=mode)["error"] == error
+    assert rig.session.phase == "paused"
+    assert rig.do("attempt", task=TASK, mode="baseline")["ok"]
+
+
+def test_evaluate_runs_on_a_read_only_pod(tmp_path):
+    rig = _correction_rig(tmp_path, state="read_only")
+    rig.attempt(2, mode="evaluate")
+    assert rig.session.phase == "attempting"
+
+
+def test_without_a_channel_only_baseline_attempts_run(rig):
+    assert rig.do("policy", policy_host="h", policy_port=5555, lang_instruction=TASK)["ok"]
+    assert rig.do("attempt", task=TASK, mode="practice")["error"] == "correction unavailable on this server"
+    assert (
+        rig.do("correction", points=2, bound=5.0, step=0.75)["error"]
+        == "correction unavailable on this server"
+    )
+    assert "correction" not in rig.statuses()[-1]
+
+
+def test_the_correction_command_goes_to_the_pod_while_paused(tmp_path):
+    rig = _correction_rig(tmp_path)
+    assert rig.do("correction", points=2, bound=6.0, step=1.0, reset=True)["ok"]
+    assert rig.channel.configs == [(2, 6.0, 1.0, True)]
+    rig.attempt(2, mode="practice")
+    assert rig.do("correction", points=1, bound=5.0, step=0.75)["error"] == "not paused"
+    assert len(rig.channel.configs) == 1
+
+
+def test_the_status_reports_the_correction_and_its_limit_share(tmp_path):
+    rig = _correction_rig(tmp_path)
+    rig.channel.bound = 2.0
+    rig.attempt(1, mode="practice")
+    rig.runner.swap(_plan(6, {PAN: 2.0}))
+    rig.tick(9)  # 1/3, 2/3 of the way, then at the bound for 7 of the 10 ticks
+    rig.do("pause")
+    status = rig.statuses()[-1]["correction"]
+    assert status == {
+        "state": "ready",
+        "writable": True,
+        "attempts": 7,
+        "updates": 120,
+        "buffer_rows": 700,
+        "last_learning": {"updates": 84, "seconds": 0.9},
+        "applied_max": 2.0,
+        "at_limit_pct": 70,
+        "seq": 0,  # reset when the policy stopped
+        "points": 1,
+        "bound": 2.0,
+        "step": 0.75,
+        "loop": {"refetchAfter": 3},
+    }
+    assert rig.channel.cleared == 1  # the attempt cleared a refusal
+    rig.channel.refused = "Send it again with reset"
+    rig.tick(20)
+    assert rig.statuses()[-1]["correction"]["refused"] == "Send it again with reset"
