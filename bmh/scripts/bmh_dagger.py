@@ -7,25 +7,33 @@ switches between policy, hold, rewind and teleoperation inside one loop, so a sw
 costs one tick. (`bmh-policy-client` and `bmh-record` each need the serial ports and the
 cameras, and ~10 s to start, so they cannot be alternated.)
 
-Only the operator's correction is recorded: each take-over becomes one episode of a v3
-staging dataset that has exactly the features of a `bmh-record` staging dataset. The
-connection itself is not: the follower follows the leader for `takeover_settle_s` before
-the first frame is written, so the bounce of the connection (the blend, the leader assist
-letting go, the operator taking the arms' weight) stays out of the episode.
+Of a running policy, only the operator's correction is recorded: each take-over becomes
+one episode of a v3 staging dataset that has exactly the features of a `bmh-record`
+staging dataset. The connection itself is not: the follower follows the leader for
+`takeover_settle_s` before the first frame is written, so the bounce of the connection
+(the blend, the leader assist letting go, the operator taking the arms' weight) stays out
+of the episode. The other way into the dataset is a practice attempt (`attempt`): the
+policy drives and every policy tick is written (the observation and the action sent);
+the operator's `outcome` keeps it as an episode (`very_good`) or drops it.
 
 Session phases:
 
     connecting  not connected yet                          -> paused (prints DAGGER_READY)
-    paused      holds history[cursor]                      -> run, step, home, align, jitter,
-                                                              relax, finish
+    paused      holds history[cursor]                      -> run, step, home, align, attempt,
+                                                              jitter, relax, finish
     running     policy chunks (look-ahead, smoothing)      -> pause, align; policy error -> paused
-    stepping    one history frame per tick to the cursor   -> arrival -> paused; pause, run, step, home, align
-    homing      smoothstep ramp to the Home pose           -> arrival -> paused; pause
+    stepping    one history frame per tick to the cursor   -> arrival -> paused; pause, run, step, home,
+                                                              align, attempt
+    homing      smoothstep ramp to the Home pose           -> arrival -> paused (attempting after an
+                                                              `attempt` with `home`); pause -> paused
     aligning    holds; compares the leader with the hold   -> aligned 0.4 s (auto_start) or record
                                                               -> settling; cancel -> paused
     settling    follows the leader (blended in), writes    -> 3 s later -> recording; cancel -> paused
                 nothing yet
     recording   follows the leader, writes                 -> save / discard -> saving
+    attempting  policy chunks, writes one frame per tick   -> outcome -> saving; pause, policy error,
+                                                              episode_time_s -> judging
+    judging     holds the last action, frames pending      -> outcome -> saving
     saving      servos keep their last goal (loop blocked) -> paused
     jittering   smoothstep ramp of the head to a new pose  -> arrival -> paused
     relaxed     torque off on every motor, sends nothing   -> hold -> paused
@@ -35,8 +43,15 @@ The controller-app drives it with JSON lines on stdin and reads `BMH_DAGGER` /
 `BMH_DAGGER_ACK` lines from stdout (see `bmh/dagger/protocol.py`). A command that is not
 valid in the current phase is refused, never queued. `finish`, stdin EOF (the app died),
 SIGTERM / SIGINT and any error all end the session through the same path: an unsaved take
-is discarded, the dataset is finalized, robot and leader are disconnected. An error then
-prints `ERROR <message>` and exits 1, so saved episodes survive a hardware fault.
+or an unjudged attempt is discarded, the dataset is finalized, robot and leader are
+disconnected. An error then prints `ERROR <message>` and exits 1, so saved episodes survive
+a hardware fault.
+
+Practice: an attempt's frames are the take's (same recorder, same `saving` path), so a
+`very_good` attempt is an episode like a take. Its id (`<session>-<n>`: 8 hex characters
+drawn at start, then a running number) is reported in the status's `attempt` and, once
+judged, `last_attempt`. A practice session needs no leader: without `teleop` in the config
+only the robot connects, and `align` / `assist` are refused.
 
 Reused as they are from the policy client: the adapter, the policy connect, the inference
 worker (which logs the `BMH_TARGET` lines), look-ahead and smoothing, and the loop
@@ -68,7 +83,7 @@ session) leaves it: the torque comes back on where the arms are, and the history
 at that pose, because the frames before no longer lead to it.
 
 The JSON config mirrors `bmh-record`'s (`robot`, `teleop` and `dataset` are the same
-blocks):
+blocks; `teleop` is optional, see Practice):
 
     {
       "robot": {"type": "bi_so_follower", ...},
@@ -90,7 +105,8 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import IO, Any, Protocol
@@ -102,6 +118,9 @@ from bmh.dagger.protocol import (
     Align,
     Assist,
     AssistState,
+    Attempt,
+    AttemptEnd,
+    AttemptResult,
     Cancel,
     Command,
     Discard,
@@ -111,6 +130,7 @@ from bmh.dagger.protocol import (
     Home,
     Invalid,
     Jitter,
+    Outcome,
     Pause,
     Phase,
     Policy,
@@ -122,6 +142,8 @@ from bmh.dagger.protocol import (
     Step,
     format_ack,
     format_align,
+    format_attempt,
+    format_last_attempt,
     format_status,
 )
 from bmh.dagger.takeover import AlignGate, AlignState, TakeoverBlend, alignment
@@ -159,8 +181,9 @@ class DaggerConfig:
     """JSON configuration of `bmh-dagger` (decoded with `draccus.decode`, like `bmh-record`)."""
 
     robot: RobotConfig
-    teleop: TeleoperatorConfig
     dataset: DatasetRecordConfig
+    # The leader. `None` (the key left out) is a practice session: attempts only, no take-over.
+    teleop: TeleoperatorConfig | None = None
     # Rate the arms are commanded at while the operator steers. A multiple of `dataset.fps`:
     # a frame is recorded on every `control_fps // dataset.fps`-th command, as in `bmh-record`.
     control_fps: int = 60
@@ -265,12 +288,26 @@ class _HomeRamp:
     t0: float | None = None
 
 
+@dataclass
+class _Attempt:
+    """The open practice attempt, from `attempting` until its `saving` is done."""
+
+    id: str
+    task: str
+    # When the policy was resumed for it.
+    t0: float
+    # Frozen when it stops driving (`judging`, or straight to `saving` on an outcome).
+    seconds: float | None = None
+    ended: AttemptEnd | None = None
+    result: AttemptResult | None = None
+
+
 class DaggerSession:
     """The session's state machine: one `tick` per control period.
 
     Owns no hardware set-up or tear-down (see `run_session`); it is handed a connected
-    robot and leader, the take recorder and the policy runner, and is driven by the
-    commands `read_commands` returns.
+    robot and leader (no leader in a practice session), the take recorder and the policy
+    runner, and is driven by the commands `read_commands` returns.
     """
 
     def __init__(
@@ -287,13 +324,15 @@ class DaggerSession:
         stiffen: Callable[[], dict[str, float]],
         loop_watcher: LoopFileWatcher | None = None,
         stop_requested: Callable[[], bool] = lambda: False,
+        session_id: str | None = None,
     ):
         """Wire the session up; nothing moves before `start`.
 
         Args:
             robot: Connected follower.
             teleop: Connected leader; its ``last_message_age_s`` (when it has one) guards
-                the start of a take against a dead stream.
+                the start of a take against a dead stream. ``None`` for a practice
+                session: attempts only, every take-over command is refused.
             recorder: Writes the takes.
             runner: Plays the policy.
             cfg: The session's configuration.
@@ -303,6 +342,8 @@ class DaggerSession:
             stiffen: Turns it back on where the arms are; returns that pose as an action.
             loop_watcher: Live loop settings, ``None`` for fixed ones.
             stop_requested: Polled every tick; ``True`` finishes the session.
+            session_id: First part of every attempt id (``[a-z0-9]``); default 8 random
+                hex characters.
         """
         self._robot = robot
         self._teleop = teleop
@@ -343,6 +384,14 @@ class DaggerSession:
         self._max_take_frames = max(1, round(cfg.dataset.episode_time_s * cfg.dataset.fps))
         self._save_pending: bool | None = None
 
+        # Practice attempts. An `attempt` with `home` waits in `_attempt_after_home` while
+        # the robot ramps there; `_last_attempt` is the status object of the last judged one.
+        self._session_id = session_id if session_id is not None else uuid.uuid4().hex[:8]
+        self._attempt_n = 0
+        self._attempt: _Attempt | None = None
+        self._attempt_after_home: Attempt | None = None
+        self._last_attempt: dict[str, object] | None = None
+
         self._finish = False
         self._reported_phase: Phase | None = None
         self._status_at = 0.0
@@ -376,7 +425,7 @@ class DaggerSession:
 
     def period_s(self) -> float:
         """Seconds until the next tick is due, by phase."""
-        if self.phase == "running":
+        if self.phase in ("running", "attempting"):
             return self._runner.period_s()
         if self.phase in ("aligning", "settling", "recording"):
             return 1.0 / self._cfg.control_fps
@@ -426,6 +475,8 @@ class DaggerSession:
                 self._send(self.hold)
         elif self.phase == "running":
             self._tick_running(now)
+        elif self.phase == "attempting":
+            self._tick_attempting(now)
         elif self.phase == "stepping":
             self._tick_stepping()
         elif self.phase == "homing":
@@ -439,10 +490,11 @@ class DaggerSession:
         elif self.phase in ("settling", "recording"):
             self._tick_take(now)
         else:
-            self._send(self.hold)
-        if self.phase in ("paused", "stepping", "homing", "jittering", "relaxed"):
+            self._send(self.hold)  # paused, judging
+        if self.phase in ("paused", "stepping", "homing", "jittering", "relaxed", "judging"):
             # A target set while the policy does not drive is still probed (its chunk is
-            # dropped), so the app sees `ready` or the error before Run.
+            # dropped), so the app sees `ready` or the error before Run. While judging, a
+            # reply that was in flight when the attempt stopped is drained (and dropped).
             self._runner.tick(now)
             self._runner.fire(self._robot.get_observation)
         if self.phase != "aligning" or self._assist != "on":
@@ -475,27 +527,54 @@ class DaggerSession:
             self._finish = True
             return None
         if isinstance(cmd, Policy):
+            if self._attempt is not None:
+                return "not during an attempt"
             if phase in ("aligning", "settling", "recording", "saving"):
                 return "not during a take-over"
             self._runner.set_target(cmd.policy_host, cmd.policy_port, cmd.lang_instruction, cmd.api_token)
             return None
-        if isinstance(cmd, Run):
+        if isinstance(cmd, (Run, Attempt)):
             if phase not in ("paused", "stepping"):
                 return "not paused"
             if self._runner.policy_state == "none":
                 return "no policy set"
+            if isinstance(cmd, Attempt):
+                if cmd.home is None:
+                    self._begin_attempt(cmd, now)
+                    return None
+                # The attempt begins when the ramp arrives (`_tick_homing`).
+                error = self._start_home(cmd.home)
+                if error is None:
+                    self._attempt_after_home = cmd
+                return error
             self._settle_at_cursor()
             self._runner.resume(self.hold)
             self.phase = "running"
             return None
         if isinstance(cmd, Pause):
+            if phase == "attempting":
+                # Stops the policy; the operator still has to judge it.
+                self._end_attempt(now, "pause")
+                return None
             if phase == "running":
                 self._runner.suspend()
             elif phase == "homing":
                 self._end_home()
+                self._attempt_after_home = None  # the attempt waiting for the ramp is off
             elif phase != "stepping":
                 return "nothing to pause"
             self.phase = "paused"
+            return None
+        if isinstance(cmd, Outcome):
+            if phase not in ("attempting", "judging"):
+                return "no attempt to judge"
+            if phase == "attempting":
+                self._end_attempt(now, None)
+            if self._attempt is not None:
+                self._attempt.result = cmd.result
+            # Saved or dropped on the next tick, the same way as a take.
+            self._save_pending = cmd.result == "very_good"
+            self.phase = "saving"
             return None
         if isinstance(cmd, Step):
             if phase not in ("paused", "stepping"):
@@ -506,12 +585,7 @@ class DaggerSession:
         if isinstance(cmd, Home):
             if phase not in ("paused", "stepping"):
                 return "not paused"
-            target = {key: value for key, value in cmd.pose.items() if key in self._robot.action_features}
-            if not target:
-                return "the Home position names no joint of this robot"
-            self._home = _HomeRamp(start=self.hold, target=target)
-            self.phase = "homing"
-            return None
+            return self._start_home(cmd.pose)
         if isinstance(cmd, Jitter):
             if phase != "paused":
                 return "not paused"
@@ -540,6 +614,10 @@ class DaggerSession:
             self.phase = "paused"
             logger.info("Motors stiffened, holding the current pose")
             return None
+        if isinstance(cmd, (Align, Assist)) and self._teleop is None:
+            # A practice session; `record`, `cancel`, `save` and `discard` are refused by
+            # their phase, which only `align` reaches.
+            return "this session has no leader"
         if isinstance(cmd, Align):
             if phase not in ("paused", "running", "stepping"):
                 return "not paused or running"
@@ -592,6 +670,15 @@ class DaggerSession:
         self._history.truncate(self._cursor)
         self._cursor = 0
 
+    def _start_home(self, pose: Mapping[str, float]) -> str | None:
+        """Ramp from the hold pose to ``pose`` (`homing`). Returns why not, or ``None``."""
+        target = {key: value for key, value in pose.items() if key in self._robot.action_features}
+        if not target:
+            return "the Home position names no joint of this robot"
+        self._home = _HomeRamp(start=self.hold, target=target)
+        self.phase = "homing"
+        return None
+
     def _tick_running(self, now: float) -> None:
         action = self._runner.tick(now)
         if self._runner.policy_state == "error":
@@ -606,6 +693,50 @@ class DaggerSession:
             self._send(action)
             self._history.push(action)
         self._runner.fire(self._robot.get_observation)
+
+    def _begin_attempt(self, cmd: Attempt, now: float) -> None:
+        self._settle_at_cursor()
+        self._recorder.frames = 0
+        self._attempt_n += 1
+        self._attempt = _Attempt(id=f"{self._session_id}-{self._attempt_n}", task=cmd.task, t0=now)
+        self._runner.resume(self.hold)
+        self.phase = "attempting"
+        logger.info('attempt %s: "%s"', self._attempt.id, cmd.task)
+
+    def _tick_attempting(self, now: float) -> None:
+        """The policy drives as in `running`; every tick it plays is a frame of the attempt."""
+        attempt = self._attempt
+        if attempt is None:
+            raise RuntimeError("attempting without an attempt")
+        action = self._runner.tick(now)
+        if self._runner.policy_state == "error":
+            self._send(self.hold)
+            self._end_attempt(now, "policy_error")
+            return
+        if action is None:
+            # The first chunk is on its way: hold, and write nothing yet.
+            self._send(self.hold)
+            self._runner.fire(self._robot.get_observation)
+            return
+        # Observed before the send, and the action recorded is the action sent, as in a take.
+        observation = self._robot.get_observation()
+        self._send(action)
+        self._history.push(action)
+        self._recorder.add(observation, action, attempt.task)
+        if self._recorder.frames >= self._max_take_frames:
+            logger.info("attempt %s reached dataset.episode_time_s — judging it", attempt.id)
+            self._end_attempt(now, "time_limit")
+            return
+        # The same observation serves the next request (a copy: the worker adds `lang` to it).
+        self._runner.fire(lambda: dict(observation))
+
+    def _end_attempt(self, now: float, ended: AttemptEnd | None) -> None:
+        """The policy stops; the robot holds the last action sent (the newest history frame)."""
+        self._runner.suspend()
+        if self._attempt is not None:
+            self._attempt.seconds = now - self._attempt.t0
+            self._attempt.ended = ended
+        self.phase = "judging"
 
     def _tick_stepping(self) -> None:
         if self._cursor != self._step_target:
@@ -627,6 +758,9 @@ class DaggerSession:
             logger.info("Home position reached")
             self._end_home()
             self.phase = "paused"
+            pending, self._attempt_after_home = self._attempt_after_home, None
+            if pending is not None:
+                self._begin_attempt(pending, now)
 
     def _tick_jittering(self, now: float) -> None:
         ramp = self._jitter
@@ -676,7 +810,7 @@ class DaggerSession:
         self._assisting = True
 
     def _release_assist(self) -> None:
-        if self._assisting:
+        if self._assisting and self._teleop is not None:
             self._assisting = False
             self._teleop.release_feedback()
 
@@ -757,13 +891,22 @@ class DaggerSession:
         self.phase = "saving"
 
     def _finish_take(self) -> None:
-        """Save or drop the take. Blocks while videos encode; the servos keep their last goal."""
+        """Save or drop the take or attempt. Blocks while videos encode; the servos keep their last goal."""
+        attempt = self._attempt
+        what = "take" if attempt is None else f"attempt {attempt.id}"
+        frames = self._recorder.frames  # `save` / `discard` zero it
+        episode: int | None = None
         if self._save_pending:
             if self._recorder.save():
-                logger.info("take saved as episode %d", self._recorder.episodes - 1)
+                episode = self._recorder.episodes - 1
+                logger.info("%s saved as episode %d", what, episode)
         else:
             self._recorder.discard()
-            logger.info("take discarded")
+            logger.info("%s discarded", what)
+        if attempt is not None:
+            # `outcome` set the result before `saving`; `last_attempt` reports it until the next one.
+            self._last_attempt = format_last_attempt(attempt.id, attempt.result or "discard", episode, frames)
+            self._attempt = None
         self._save_pending = None
         self.phase = "paused"
 
@@ -807,6 +950,11 @@ class DaggerSession:
         if self.phase == "settling":
             connected_s = 0.0 if self._take_t0 is None else now - self._take_t0
             record_in_s = max(0.0, self._cfg.takeover_settle_s - connected_s)
+        attempt = None
+        current = self._attempt
+        if current is not None and self.phase in ("attempting", "judging", "saving"):
+            seconds = now - current.t0 if current.seconds is None else current.seconds
+            attempt = format_attempt(current.id, self._recorder.frames, seconds, current.ended)
         self._emit(
             format_status(
                 self.phase,
@@ -817,15 +965,23 @@ class DaggerSession:
                 hold=self.hold if self.phase in ("paused", "aligning") else None,
                 align=align,
                 take_frames=self._recorder.frames
-                if self.phase in ("aligning", "settling", "recording", "saving")
+                if self.phase in ("aligning", "settling", "recording", "saving") and attempt is None
                 else None,
                 record_in_s=record_in_s,
+                attempt=attempt,
+                last_attempt=self._last_attempt,
             )
         )
 
 
 def _connect_both(robot: Any, teleop: Any) -> None:
-    """Connect the leader stream and the robot side by side; raise the first failure."""
+    """Connect the leader stream and the robot side by side; raise the first failure.
+
+    Without a leader (``teleop`` is ``None``, a practice session) only the robot connects.
+    """
+    if teleop is None:
+        robot.connect()
+        return
     errors: list[BaseException] = []
 
     def connect_teleop() -> None:
@@ -865,7 +1021,7 @@ def run_session(
     Args:
         cfg: The decoded configuration.
         robot: A `bi_so_follower` (its arms' buses are read for the start pose).
-        teleop: The leader teleoperator.
+        teleop: The leader teleoperator, or ``None`` for a practice session.
         stream: Where the command lines come from (stdin).
         emit: Writes one protocol line (stdout).
         stop_requested: Polled every tick; ``True`` finishes the session (signals).
@@ -903,7 +1059,8 @@ def run_session(
             try:
                 _connect_both(robot, teleop)
                 logger.info(
-                    "Robot and leader connected. Recording at %d fps, arm commands at %d Hz",
+                    "%s connected. Recording at %d fps, arm commands at %d Hz",
+                    "Robot (no leader: practice session)" if teleop is None else "Robot and leader",
                     cfg.dataset.fps,
                     cfg.control_fps,
                 )
@@ -951,6 +1108,8 @@ def run_session(
         if runner is not None:
             runner.close()
         for name, device in (("robot", robot), ("leader", teleop)):
+            if device is None:
+                continue  # no leader in a practice session
             try:
                 if device.is_connected:
                     device.disconnect()
@@ -990,7 +1149,7 @@ def main(argv: list[str] | None = None) -> None:
         signal.signal(signum, lambda *_: stop.set())
 
     robot = make_robot_from_config(cfg.robot)
-    teleop = make_teleoperator_from_config(cfg.teleop)
+    teleop = make_teleoperator_from_config(cfg.teleop) if cfg.teleop is not None else None
     sys.exit(run_session(cfg, robot, teleop, stream=sys.stdin, stop_requested=stop.is_set))
 
 
