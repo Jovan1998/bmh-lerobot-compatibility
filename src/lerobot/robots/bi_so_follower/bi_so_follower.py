@@ -64,6 +64,10 @@ class BiSOFollower(BimanualMixin, Robot):
             position_d_coefficient=config.left_arm_config.position_d_coefficient,
             use_degrees=config.left_arm_config.use_degrees,
             num_read_retries=config.left_arm_config.num_read_retries,
+            read_retry_window_s=config.left_arm_config.read_retry_window_s,
+            telemetry_hz=config.left_arm_config.telemetry_hz,
+            telemetry_window_s=config.left_arm_config.telemetry_window_s,
+            telemetry_summary_s=config.left_arm_config.telemetry_summary_s,
             with_head=config.left_arm_config.with_head,
             cameras=left_arm_cameras,
         )
@@ -79,6 +83,10 @@ class BiSOFollower(BimanualMixin, Robot):
             position_d_coefficient=config.right_arm_config.position_d_coefficient,
             use_degrees=config.right_arm_config.use_degrees,
             num_read_retries=config.right_arm_config.num_read_retries,
+            read_retry_window_s=config.right_arm_config.read_retry_window_s,
+            telemetry_hz=config.right_arm_config.telemetry_hz,
+            telemetry_window_s=config.right_arm_config.telemetry_window_s,
+            telemetry_summary_s=config.right_arm_config.telemetry_summary_s,
             with_head=config.right_arm_config.with_head,
             cameras=config.right_arm_config.cameras,
         )

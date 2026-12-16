@@ -213,6 +213,9 @@ class SerialMotorsBus(MotorsBusBase):
             m.id: self._models[m.model][1] for m in self.motors.values()
         }
         self._bus: rustypot.Bus | None = None  # open while connected
+        # BMH: what each motor (by id) was last told about its torque. A servo that loses power
+        # comes back with the torque off; this tells that apart from an arm relaxed on purpose.
+        self.torque_commanded: dict[int, bool] = {}
 
         self._validate_motors()
 
@@ -639,6 +642,7 @@ class SerialMotorsBus(MotorsBusBase):
         names = self._get_motors_list(motors)
         ids = [self._get_motor_id(motor) for motor in names]
         failed = self._connected_bus.set_torque(ids, enabled, retries=num_retry)
+        self.torque_commanded.update({id_: enabled for id_ in ids if id_ not in failed})  # BMH
         if failed:
             details = ", ".join(
                 f"'{self._id_to_name(id_)}' (motor ID {id_}): {error}" for id_, error in failed.items()
