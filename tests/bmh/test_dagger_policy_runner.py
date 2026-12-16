@@ -439,3 +439,47 @@ def test_close_stops_the_worker_and_closes_the_client():
     assert not rig.runner._worker.is_alive()
     assert rig.connect.clients[0].closed == 1
     assert rig.adapter.policy is None
+
+
+# --------------------------------------------------------------------------- correction info
+
+
+class _InfoAdapter(_FakeAdapter):
+    """Answers `Chunk`s whose `info` names the call, as `CorrectionAdapter` does."""
+
+    def get_action(self, obs: dict):
+        from bmh.dagger.correction_link import Chunk
+
+        steps = super().get_action(obs)
+        return Chunk(steps, {"call": len(self.calls)})
+
+
+def test_a_swap_exposes_its_chunks_info(rig_factory):
+    rig = rig_factory(_InfoAdapter())
+    assert (rig.runner.swaps, rig.runner.swap_info) == (0, None)
+    rig.start()
+    assert rig.step() == {"j": 100.0}  # chunk 1 swapped in
+    assert (rig.runner.swaps, rig.runner.swap_info) == (1, {"call": 1})
+    rig.step()
+    rig.step()  # refetch after 3: request 2 fires
+    assert rig.step_with_reply() is not None
+    assert (rig.runner.swaps, rig.runner.swap_info) == (2, {"call": 2})
+
+
+def test_a_dropped_reply_never_counts_as_a_swap(rig_factory):
+    gate = threading.Event()
+    rig = rig_factory(_InfoAdapter(gates={2: gate}))
+    rig.start()
+    for _ in range(3):
+        rig.step()  # request 2 is in flight
+    rig.runner.suspend()
+    gate.set()
+    assert rig.step_with_reply() is None  # dropped on arrival
+    assert (rig.runner.swaps, rig.runner.swap_info) == (1, {"call": 1})
+
+
+def test_plain_chunks_give_no_info(rig_factory):
+    rig = rig_factory()
+    rig.start()
+    rig.step()
+    assert (rig.runner.swaps, rig.runner.swap_info) == (1, None)

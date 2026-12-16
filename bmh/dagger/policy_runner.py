@@ -20,6 +20,10 @@ What differs, because a DAgger session is not always running the policy:
   sees ``ready`` or the error before the operator presses Run. That costs one inference
   whose chunk is dropped.
 - The policy's ``feedback_*`` values are split off and ignored (v1).
+- Each chunk that is swapped in counts in `swaps`, and its ``info`` (a
+  `bmh.dagger.correction_link.Chunk`'s, ``None`` for a plain list) is `swap_info`: the
+  session adopts the correction plan of exactly the chunk the robot plays. A reply that is
+  dropped (stale, or a probe while suspended) never counts.
 """
 
 from __future__ import annotations
@@ -78,6 +82,9 @@ class PolicyRunner:
         self.remaining_at_fire = 0
         self.consumed_since_swap = 0
         self.fire_now = False
+        # Chunks swapped in so far, and the `info` of the last one (correction policy).
+        self.swaps = 0
+        self.swap_info: dict[str, Any] | None = None
 
         self._target: InferenceTarget | None = None
         self._seq = 0
@@ -268,6 +275,9 @@ class PolicyRunner:
             # A probe while suspended, or an answer to where the robot was before the
             # last suspend / resume: not for the pose the robot is in now.
             return
+        # Read before the horizon cut below: slicing a `Chunk` returns a plain list.
+        self.swap_info = getattr(new_chunk, "info", None)
+        self.swaps += 1
 
         # Cut to the horizon on arrival, so a live change also applies to a request
         # that was already in flight.
