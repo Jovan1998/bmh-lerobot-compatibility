@@ -371,6 +371,9 @@ session with no leader, in which only the robot connects and `align` / `assist` 
 | `home_ramp_s` | 2.5 | Duration of the Home ramp. |
 | `jitter_ramp_s` | 1.0 | Duration of the head's move to its next jitter pose (`jitter`). |
 | `probe_timeout_ms` / `timeout_ms` | 5000 / 15000 | Policy server timeouts, as for `bmh-policy-client`. |
+| `correction_slew_per_tick` | 0.15 | Correction policy: fastest change of an applied offset per policy tick (degrees; gripper units). |
+| `correction_max_offset` | 8.0 | Correction policy: client-side cap of any offset, independent of the pod's bound (1..8). |
+| `correction_timeout_ms` | 2000 | Correction policy: timeout of the correction channel's calls (`correction_status`, ...). |
 
 **Phases.**
 
@@ -409,8 +412,9 @@ session with no leader, in which only the robot connects and `align` / `assist` 
 {"id": 13, "cmd": "jitter", "pose": {"left_head_pan.pos": 3.2, "left_head_tilt.pos": -11.5}}
 {"id": 14, "cmd": "relax"}
 {"id": 15, "cmd": "hold"}
-{"id": 16, "cmd": "attempt", "task": "put the cube in the bowl", "home": {"left_shoulder_pan.pos": 0.0}}
+{"id": 16, "cmd": "attempt", "task": "put the cube in the bowl", "home": {"left_shoulder_pan.pos": 0.0}, "mode": "practice"}
 {"id": 17, "cmd": "outcome", "result": "very_good"}
+{"id": 21, "cmd": "correction", "points": 2, "bound": 5.0, "step": 0.75, "reset": false}
 ```
 
 stdin, not a polled file like the policy client's control file: these are events, and two of
@@ -446,7 +450,7 @@ BMH_DAGGER {"phase": "aligning", "policy": "ready", "history": 412, "cursor": 0,
 BMH_DAGGER {"phase": "settling", "policy": "ready", "history": 413, "cursor": 0, "episodes": 3, "take": {"frames": 0, "record_in_s": 2.35}}
 BMH_DAGGER {"phase": "attempting", "policy": "ready", "history": 131, "cursor": 0, "episodes": 3, "attempt": {"id": "7c1e9a04-2", "frames": 130, "seconds": 4.52}}
 BMH_DAGGER {"phase": "judging", "policy": "ready", "history": 413, "cursor": 0, "episodes": 3, "attempt": {"id": "7c1e9a04-2", "frames": 412, "seconds": 13.9, "ended": "pause"}}
-BMH_DAGGER {"phase": "paused", "policy": "ready", "history": 413, "cursor": 0, "episodes": 4, "hold": {"left_shoulder_pan.pos": 12.3}, "last_attempt": {"id": "7c1e9a04-2", "result": "very_good", "episode": 3, "frames": 412}}
+BMH_DAGGER {"phase": "paused", "policy": "ready", "history": 413, "cursor": 0, "episodes": 4, "hold": {"left_shoulder_pan.pos": 12.3}, "last_attempt": {"id": "7c1e9a04-2", "result": "very_good", "episode": 3, "frames": 412}, "correction": {"state": "learning", "writable": true, "attempts": 12, "updates": 340, "buffer_rows": 5120, "last_learning": {"updates": 84, "seconds": 0.9}, "applied_max": 0.42, "at_limit_pct": 12, "seq": 88, "points": 1, "bound": 5.0, "step": 0.75}}
 BMH_TARGET {...}   as bmh-policy-client, logged by the reused inference worker
 BMH_LOOP {...}     as bmh-policy-client
 ERROR <message>    then exit 1
@@ -458,8 +462,9 @@ error is in the `BMH_TARGET` line). `hold` is present while `paused` and `aligni
 `aligning`, `take` from `aligning` to `saving` (with `record_in_s`, the seconds until the first
 frame is written, while `settling`). `attempt` takes the place of `take` from `attempting` to
 the `saving` of an attempt, and `last_attempt` is present from the first judged attempt on (see
-"Practice attempts"). New keys are appended after `take`, so the order of the older ones never
-changes. Values are rounded to 2 decimals.
+"Practice attempts"). `correction` is always present (see "Correction policy"). New keys are
+appended after `take`, so the order of the older ones never changes. Values are rounded to 2
+decimals.
 
 **Practice attempts.** `attempt` (while `paused` or `stepping`, with a policy set) lets the
 policy drive one attempt. With `home` (a pose like the `home` command's) the robot first ramps
@@ -489,6 +494,58 @@ action sent, the frames stay pending. `outcome` (while `attempting` or `judging`
 Frames are written at the policy's tick rate (30 Hz at `speed_pct` 100) and stored at
 `dataset.fps`. An older `bmh-dagger` answers `attempt` and `outcome` with `unknown cmd` and
 needs `teleop`.
+
+**Correction policy** (BMHAPP-32). A GR00T inference pod can learn a small correction on top
+of the frozen base policy from the operator's verdicts on practice attempts: one bounded
+offset per arm and gripper joint (never the head), added on the robot as the very last step
+before the servos. The wire format is the platform's `bmh-runner-common/PROTOCOL.md`,
+"Correction (v1)".
+
+- An attempt's `mode` (default `baseline`): `baseline` runs without a correction (the pod
+  still stores the attempt), `practice` explores and the pod learns after the attempt,
+  `evaluate` applies what was learned without exploring. `practice` and `evaluate` are refused
+  with `correction unavailable on this server` while the pod offers none (state
+  `unsupported`, `unreachable`, `unavailable`, or no answer yet), `the correction is still
+  loading` while it loads, and `practice` with `another pod of yours is learning this
+  correction; only evaluate here` on a read-only pod.
+- A second socket (`bmh/dagger/correction_channel.py`, its own thread) asks the pod for
+  `correction_status` of the current instruction every second, sends each `outcome` as the
+  attempt's verdict (`correction_attempt_end`, with the loop settings the attempt started
+  with) and `finish` with an open attempt as `discard`. The policy requests stay on the
+  inference worker: inside an attempt each one carries a `correction` block (attempt id,
+  mode, policy ticks so far, the applied offset and its target, the last command sent), and
+  the chunk brings the pod's one or two target offsets in its `info`
+  (`bmh/dagger/correction_link.py`, `CorrectionAdapter` / `CorrectionClient`). No block goes
+  out before the pod answered `correction_status`, so a pod from before BMHAPP-32 (`unknown
+  endpoint`) never sees one.
+- The robot plays the chunk exactly as without a correction (cut, stale drop, crossfade,
+  look-ahead, smoothing) and adds the offset last (`bmh/policy_client/correction.py`). On the
+  tick a chunk is swapped in, its plan is adopted: point k of n is due `k * refetch_after / n`
+  policy ticks later, each joint glides linearly from the offset applied now and never faster
+  than `correction_slew_per_tick`; after the last point it holds. What is sent, pushed to the
+  history and recorded as the dataset action is the base action plus the offset; grippers stay
+  in 0..100. A `baseline` attempt never applies an offset.
+- When the policy stops driving (pause, a policy error, the time limit, an outcome), the robot
+  holds the last sent pose (offset included) and the offset is reset to zero without motion;
+  the next attempt starts at zero and glides up.
+- `correction` (while paused) changes the settings for the current instruction: points per
+  request 1 or 2, the largest offset `bound` 1..8 and the `step` per point 0.25..1.5 (degrees).
+  The pod accepts a higher bound, a higher step and 1 → 2 points and keeps what it learned;
+  a lower value or 2 → 1 needs `"reset": true`, which deletes the prompt's correction. A
+  refusal arrives asynchronously as `correction.refused` in the status, until the next
+  `correction` command or attempt.
+- `correction` in the status: the pod's `state` (`unavailable`, `loading`, `ready`,
+  `learning`, `read_only`), `unsupported`, `unreachable` (with `error`) or `null` before the
+  first answer; `writable`, `attempts`, `updates`, `buffer_rows`, `last_learning`, `points`,
+  `bound`, `step` and `loop` from the pod; `applied_max` (largest applied offset of the current
+  or last attempt), `at_limit_pct` (share of its policy ticks with a joint's offset within 5 %
+  of the bound) and `seq` (the pod's seq of the plan adopted last). Refused commands:
+  `correction` outside `paused` is `not paused`, without a correction
+  `correction unavailable on this server`.
+
+Outside attempts (`running`), and in a `baseline` attempt against a pod without corrections,
+the actions sent are bit-identical to before. `bmh-policy-client` (the Physical Agent) has no
+corrections.
 
 **How a take starts.** The reference for the alignment is the pose the follower was last
 *commanded*, not the pose it measures: a gripper squeezing an object never reaches its goal, and

@@ -23,8 +23,9 @@
     {"id": 14, "cmd": "relax"}
     {"id": 15, "cmd": "hold"}
     {"id": 16, "cmd": "attempt", "task": "put the cube in the bowl",
-     "home": {"left_shoulder_pan.pos": 0.0}}
+     "home": {"left_shoulder_pan.pos": 0.0}, "mode": "practice"}
     {"id": 17, "cmd": "outcome", "result": "very_good"}
+    {"id": 21, "cmd": "correction", "points": 2, "bound": 5.0, "step": 0.75, "reset": false}
 
 ``assist`` switches the leader assist (the leader arms pull lightly toward the pose the
 robot holds) on or off, or changes its torque, during a take-over; ``align`` sets it at the
@@ -39,6 +40,14 @@ now and pauses there.
 is given; the robot ramps there first) and every policy tick is written as a frame.
 ``outcome`` judges it: ``very_good`` keeps it as an episode, ``failure``, ``success`` and
 ``discard`` drop its frames; the status's ``last_attempt`` reports it either way.
+
+An attempt's ``mode`` (default ``baseline``) is how the pod's correction policy takes part
+(BMHAPP-32): ``baseline`` without a correction, ``practice`` exploring and learning after
+the attempt, ``evaluate`` applying what it learned. ``practice`` and ``evaluate`` are refused
+while the pod offers no correction. ``correction`` changes the correction's settings for the
+current instruction (points per request 1 or 2, the largest offset ``bound`` 1..8 and the
+``step`` per point 0.25..1.5, degrees); only while paused. The pod answers asynchronously:
+a refusal shows up as ``correction.refused`` in the status.
 
 stdin rather than a polled file (the policy client's control file) because these are
 events, not a desired state: two of them inside one tick must both arrive, in order. The
@@ -59,7 +68,21 @@ of leaving a policy running unsupervised.
                 "seconds": 13.9, "ended": "pause"}}
     BMH_DAGGER {"phase": "paused", ..., "last_attempt": {"id": "7c1e9a04-2",
                 "result": "very_good", "episode": 3, "frames": 412}}
+    BMH_DAGGER {..., "correction": {"state": "learning", "writable": true, "attempts": 12,
+                "updates": 340, "buffer_rows": 5120, "last_learning": {"updates": 84,
+                "seconds": 0.9}, "applied_max": 0.42, "at_limit_pct": 12, "seq": 88,
+                "points": 1, "bound": 5.0, "step": 0.75}}
     ERROR <message>
+
+``correction`` is present once the process has a correction channel (always in
+`bmh-dagger`). Its ``state`` is the pod's (``unavailable``, ``loading``, ``ready``,
+``learning``, ``read_only``), ``unsupported`` for a pod without corrections, ``unreachable``
+when the pod did not answer, or ``null`` before the first answer. ``applied_max`` is the
+largest applied offset of the current or last attempt, ``at_limit_pct`` the share of its
+policy ticks in which a joint's applied offset was within 5 % of the bound, ``seq`` the
+pod's seq of the plan adopted last. ``refused`` (a text) follows a refused ``correction``
+command until the next one or the next attempt; ``loop`` is the loop settings the
+correction's data was learned with.
 
 These lines are printed, not logged: the process's log goes to stderr, and a log line of
 level ERROR would otherwise look like the final ``ERROR`` line.
@@ -104,6 +127,12 @@ AttemptResult = Literal["failure", "success", "very_good", "discard"]
 ATTEMPT_RESULTS: tuple[AttemptResult, ...] = ("failure", "success", "very_good", "discard")
 # Why an attempt went to `judging` before its outcome came.
 AttemptEnd = Literal["pause", "policy_error", "time_limit"]
+CorrectionMode = Literal["baseline", "practice", "evaluate"]
+CORRECTION_MODES: tuple[CorrectionMode, ...] = ("baseline", "practice", "evaluate")
+# Ranges of the `correction` command, the same as the pod's (`correction/config.py`).
+CORRECTION_POINTS: tuple[int, ...] = (1, 2)
+CORRECTION_BOUND_RANGE = (1.0, 8.0)
+CORRECTION_STEP_RANGE = (0.25, 1.5)
 
 # Range of `assist_torque_pct`: percent of a servo's full torque, so 10 is a `Torque_Limit`
 # of 100. 20 % is what the leader arms were bench-tested with (2026-11-12); the leader host
@@ -238,6 +267,18 @@ class Attempt:
     id: int
     task: str
     home: Mapping[str, float] | None = None
+    mode: CorrectionMode = "baseline"
+
+
+@dataclass(frozen=True)
+class Correction:
+    """Change the correction policy's settings for the current instruction (while paused)."""
+
+    id: int
+    points: int
+    bound: float
+    step: float
+    reset: bool = False
 
 
 @dataclass(frozen=True)
@@ -266,6 +307,7 @@ Command = (
     | Hold
     | Attempt
     | Outcome
+    | Correction
 )
 
 
@@ -354,6 +396,37 @@ def _attempt_result(data: Mapping[str, object]) -> AttemptResult:
     raise ValueError(f"'result' must be one of {allowed}, got {value!r}")
 
 
+def _correction_mode(data: Mapping[str, object]) -> CorrectionMode:
+    value = data.get("mode", "baseline")
+    for mode in CORRECTION_MODES:
+        if value == mode:
+            return mode
+    allowed = ", ".join(repr(mode) for mode in CORRECTION_MODES)
+    raise ValueError(f"'mode' must be one of {allowed}, got {value!r}")
+
+
+def _number_in(data: Mapping[str, object], key: str, low: float, high: float) -> float:
+    value = data.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"'{key}' must be a number, got {value!r}")
+    if not low <= value <= high:
+        raise ValueError(f"'{key}' must be in [{low:g}, {high:g}], got {value!r}")
+    return float(value)
+
+
+def _correction(command_id: int, data: Mapping[str, object]) -> Correction:
+    points = data.get("points")
+    if not _is_int(points) or points not in CORRECTION_POINTS:
+        raise ValueError(f"'points' must be 1 or 2, got {points!r}")
+    return Correction(
+        id=command_id,
+        points=points,
+        bound=_number_in(data, "bound", *CORRECTION_BOUND_RANGE),
+        step=_number_in(data, "step", *CORRECTION_STEP_RANGE),
+        reset=_flag(data, "reset", False),
+    )
+
+
 def parse_command(line: str) -> Command:
     """Decode one stdin line.
 
@@ -363,7 +436,8 @@ def parse_command(line: str) -> Command:
             wrong type or range (``cursor`` not an int >= 0, ``pose`` not a non-empty map
             of finite numbers, ``assist_torque_pct`` outside 1..20, an empty ``task``,
             a missing ``policy_host`` / ``lang_instruction``, a port outside 1..65535, an
-            attempt's ``home`` that is not such a map either, an unknown ``result``).
+            attempt's ``home`` that is not such a map either, an unknown ``result`` or
+            ``mode``, correction settings outside their ranges).
     """
     try:
         data = json.loads(line)
@@ -418,9 +492,12 @@ def parse_command(line: str) -> Command:
             id=command_id,
             task=_text(data, "task"),
             home=None if home is None else _pose(home, "home"),
+            mode=_correction_mode(data),
         )
     if cmd == "outcome":
         return Outcome(command_id, _attempt_result(data))
+    if cmd == "correction":
+        return _correction(command_id, data)
     raise ValueError(f"unknown cmd {cmd!r}")
 
 
@@ -480,6 +557,39 @@ def format_last_attempt(
     return {"id": attempt_id, "result": result, "episode": episode, "frames": frames}
 
 
+def format_correction(
+    pod: Mapping[str, object], *, applied_max: float, at_limit_pct: int, seq: int
+) -> dict[str, object]:
+    """The ``correction`` object of a status line from the channel's snapshot and the applier.
+
+    The pod's ``bounds`` are flattened to ``bound`` / ``step``; ``refused`` and ``loop`` only
+    when present.
+    """
+    bounds = pod.get("bounds")
+    bounds = bounds if isinstance(bounds, Mapping) else {}
+    out: dict[str, object] = {
+        "state": pod.get("state"),
+        "writable": bool(pod.get("writable", False)),
+        "attempts": pod.get("attempts", 0),
+        "updates": pod.get("updates", 0),
+        "buffer_rows": pod.get("buffer_rows", 0),
+        "last_learning": pod.get("last_learning"),
+        "applied_max": round(float(applied_max), 2),
+        "at_limit_pct": int(at_limit_pct),
+        "seq": int(seq),
+        "points": pod.get("points", 1),
+        "bound": bounds.get("max"),
+        "step": bounds.get("step"),
+    }
+    if pod.get("refused"):
+        out["refused"] = pod["refused"]
+    if isinstance(pod.get("loop"), Mapping):
+        out["loop"] = dict(pod["loop"])  # type: ignore[arg-type]
+    if pod.get("error"):
+        out["error"] = pod["error"]
+    return out
+
+
 def format_status(
     phase: Phase,
     policy: PolicyState,
@@ -493,6 +603,7 @@ def format_status(
     record_in_s: float | None = None,
     attempt: Mapping[str, object] | None = None,
     last_attempt: Mapping[str, object] | None = None,
+    correction: Mapping[str, object] | None = None,
 ) -> str:
     """One ``BMH_DAGGER {json}`` line; keys in this fixed order, optional ones left out.
 
@@ -509,6 +620,7 @@ def format_status(
             2 decimals; goes into the ``take`` object.
         attempt: `format_attempt` output (from attempting to saving).
         last_attempt: `format_last_attempt` output of the last judged attempt.
+        correction: `format_correction` output (a session with a correction channel).
     """
     payload: dict[str, object] = {
         "phase": phase,
@@ -530,6 +642,8 @@ def format_status(
         payload["attempt"] = dict(attempt)
     if last_attempt is not None:
         payload["last_attempt"] = dict(last_attempt)
+    if correction is not None:
+        payload["correction"] = dict(correction)
     return STATUS_PREFIX + json.dumps(payload)
 
 

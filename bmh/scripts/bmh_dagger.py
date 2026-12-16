@@ -53,6 +53,18 @@ drawn at start, then a running number) is reported in the status's `attempt` and
 judged, `last_attempt`. A practice session needs no leader: without `teleop` in the config
 only the robot connects, and `align` / `assist` are refused.
 
+Correction policy (BMHAPP-32): inside an attempt, every policy request carries a
+`correction` block (attempt id, mode, the applied offset, the last command) once the pod
+answered `correction_status` (`bmh/dagger/correction_channel.py`), and the chunk that is
+swapped in brings the pod's next one or two target offsets per arm and gripper joint
+(`bmh/dagger/correction_link.py`). The robot plays the chunk exactly as without them and
+adds the offset as the very last step (`bmh/policy_client/correction.py`): what is sent,
+pushed to the history and recorded as the dataset action is the base action plus the
+offset. When the policy stops driving, the robot holds the last sent pose and the offset
+is reset without motion. The `outcome` goes to the pod as the attempt's verdict; `finish`
+with an open attempt sends `discard`. Outside attempts, and in a `baseline` attempt
+against a pod without corrections, the actions sent are bit-identical to before.
+
 Reused as they are from the policy client: the adapter, the policy connect, the inference
 worker (which logs the `BMH_TARGET` lines), look-ahead and smoothing, and the loop
 settings file (`--loop_file` of `bmh-policy-client`, answered with the same `BMH_LOOP`
@@ -123,6 +135,8 @@ from bmh.dagger.protocol import (
     AttemptResult,
     Cancel,
     Command,
+    Correction,
+    CorrectionMode,
     Discard,
     Eof,
     Finish,
@@ -143,6 +157,7 @@ from bmh.dagger.protocol import (
     format_ack,
     format_align,
     format_attempt,
+    format_correction,
     format_last_attempt,
     format_status,
 )
@@ -155,6 +170,8 @@ from bmh.policy_client.control import (
     ramp_pose,
     validate_loop_settings,
 )
+from bmh.policy_client.correction import CorrectionApplier
+from bmh.policy_client.layout import group_key_for
 
 # Importing the camera, robot and teleoperator configs registers their `type` names, which
 # `draccus.decode` needs (the network leaders register with `lerobot.teleoperators` itself).
@@ -174,6 +191,14 @@ ALIGN_STATUS_HZ = 10.0
 LEADER_STALE_S = 0.5
 # `assist_torque_pct` is percent of full torque; the servos' `Torque_Limit` counts in 0.1 %.
 TORQUE_LIMIT_PER_PCT = 10
+# Reserved observation key of the correction block (`bmh.dagger.correction_link.CORRECTION_KEY`;
+# repeated here so this module imports nothing heavy at load time).
+CORRECTION_KEY = "__bmh_correction__"
+# Correction states in which no block is sent and no correction is offered
+# (`bmh.dagger.correction_channel.OFF_STATES`).
+CORRECTION_OFF_STATES = frozenset({None, "unreachable", "unsupported", "unavailable"})
+# An applied offset this close to the pod's bound counts as "at its limit".
+CORRECTION_AT_LIMIT = 0.95
 
 
 @dataclass
@@ -210,6 +235,12 @@ class DaggerConfig:
     # Policy server timeouts, as for `bmh-policy-client`.
     probe_timeout_ms: int = 5000
     timeout_ms: int = 15000
+    # Correction policy: the fastest change of an applied offset (degrees / gripper units per
+    # policy tick), a client-side cap of any offset (independent of the pod's bound, 1..8),
+    # and the timeout of the correction channel's calls.
+    correction_slew_per_tick: float = 0.15
+    correction_max_offset: float = 8.0
+    correction_timeout_ms: int = 2000
 
     def __post_init__(self) -> None:
         """Reject values the loop cannot run with."""
@@ -225,6 +256,9 @@ class DaggerConfig:
                 raise ValueError(f"{name} must be > 0, got {getattr(self, name)}.")
         if not self.takeover_settle_s >= 0:
             raise ValueError(f"takeover_settle_s must be >= 0, got {self.takeover_settle_s}.")
+        for name in ("correction_slew_per_tick", "correction_max_offset", "correction_timeout_ms"):
+            if not getattr(self, name) > 0:
+                raise ValueError(f"{name} must be > 0, got {getattr(self, name)}.")
 
     @property
     def control_multiplier(self) -> int:
@@ -255,6 +289,10 @@ def load_dagger_config(path: Path | str) -> DaggerConfig:
 
 class _Runner(Protocol):
     """What the session needs of `bmh.dagger.policy_runner.PolicyRunner`."""
+
+    # Chunks swapped in so far, and the `info` of the last one (the correction plan).
+    swaps: int
+    swap_info: dict[str, Any] | None
 
     @property
     def policy_state(self) -> str: ...
@@ -296,10 +334,58 @@ class _Attempt:
     task: str
     # When the policy was resumed for it.
     t0: float
+    mode: CorrectionMode = "baseline"
+    # The loop settings it started with (camelCase, as the app's `PracticeLoop`).
+    loop: dict[str, int] | None = None
     # Frozen when it stops driving (`judging`, or straight to `saving` on an outcome).
     seconds: float | None = None
     ended: AttemptEnd | None = None
     result: AttemptResult | None = None
+    # Correction: policy actions sent, of which with an offset at its limit; largest offset.
+    policy_ticks: int = 0
+    at_limit_ticks: int = 0
+    applied_max: float = 0.0
+
+
+def _loop_of(settings: LoopSettings) -> dict[str, int]:
+    """The loop settings as the controller-app's `PracticeLoop` (and the pod's `loop`)."""
+    return {
+        "speedPct": settings.speed_pct,
+        "actionHorizon": settings.action_horizon,
+        "refetchAfter": settings.refetch_after,
+        "blendFrames": settings.blend_frames,
+        "lookaheadFrames": settings.lookahead_frames,
+        "smoothingPct": settings.smoothing_pct,
+    }
+
+
+def _controlled_keys(action_keys: Any) -> list[str]:
+    """The action keys a correction may change: arm joints and grippers, never the head."""
+    keys = []
+    for key in action_keys:
+        try:
+            group = group_key_for(key)
+        except ValueError:
+            continue
+        if not group.endswith("_head"):
+            keys.append(key)
+    return keys
+
+
+def _plan_of(info: Any) -> tuple[list[dict[str, float]], int]:
+    """The correction plan of a swapped-in chunk's `info`: its points and seq; one zero point if none."""
+    correction = info.get("correction") if isinstance(info, dict) else None
+    if not isinstance(correction, dict) or correction.get("v") != 1:
+        return [{}], 0
+    points = correction.get("points")
+    if (
+        not isinstance(points, list)
+        or not 1 <= len(points) <= 2
+        or not all(isinstance(p, dict) for p in points)
+    ):
+        return [{}], 0
+    seq = correction.get("seq")
+    return points, seq if isinstance(seq, int) and not isinstance(seq, bool) else 0
 
 
 class DaggerSession:
@@ -325,6 +411,7 @@ class DaggerSession:
         loop_watcher: LoopFileWatcher | None = None,
         stop_requested: Callable[[], bool] = lambda: False,
         session_id: str | None = None,
+        channel: Any = None,
     ):
         """Wire the session up; nothing moves before `start`.
 
@@ -344,6 +431,9 @@ class DaggerSession:
             stop_requested: Polled every tick; ``True`` finishes the session.
             session_id: First part of every attempt id (``[a-z0-9]``); default 8 random
                 hex characters.
+            channel: The correction channel (`bmh.dagger.correction_channel.CorrectionChannel`);
+                ``None``: no correction policy, `practice` / `evaluate` attempts and the
+                `correction` command are refused and the status has no ``correction``.
         """
         self._robot = robot
         self._teleop = teleop
@@ -391,6 +481,15 @@ class DaggerSession:
         self._attempt: _Attempt | None = None
         self._attempt_after_home: Attempt | None = None
         self._last_attempt: dict[str, object] | None = None
+
+        # Correction policy: the pod's channel, the offsets on the sent actions, the swaps
+        # seen so far, and the attempt whose correction stats the status reports.
+        self._channel = channel
+        self._applier = CorrectionApplier(
+            _controlled_keys(robot.action_features), cfg.correction_slew_per_tick, cfg.correction_max_offset
+        )
+        self._seen_swaps = 0
+        self._correction_attempt: _Attempt | None = None
 
         self._finish = False
         self._reported_phase: Phase | None = None
@@ -459,6 +558,10 @@ class DaggerSession:
             self._finish = True
         if self._finish:
             self._release_assist()
+            attempt = self._attempt
+            if attempt is not None and attempt.result is None and self._channel is not None:
+                # Never judged: the pod drops its rows.
+                self._channel.attempt_end(attempt.id, "discard", attempt.loop)
             if self.phase == "saving":
                 # Save was pressed just before the end: the take must not be lost to it.
                 self._finish_take()
@@ -474,9 +577,9 @@ class DaggerSession:
             else:
                 self._send(self.hold)
         elif self.phase == "running":
-            self._tick_running(now)
+            self._tick_policy(now, record=False)
         elif self.phase == "attempting":
-            self._tick_attempting(now)
+            self._tick_policy(now, record=True)
         elif self.phase == "stepping":
             self._tick_stepping()
         elif self.phase == "homing":
@@ -532,6 +635,10 @@ class DaggerSession:
             if phase in ("aligning", "settling", "recording", "saving"):
                 return "not during a take-over"
             self._runner.set_target(cmd.policy_host, cmd.policy_port, cmd.lang_instruction, cmd.api_token)
+            if self._channel is not None:
+                self._channel.set_endpoint(
+                    cmd.policy_host, cmd.policy_port, cmd.api_token, cmd.lang_instruction
+                )
             return None
         if isinstance(cmd, (Run, Attempt)):
             if phase not in ("paused", "stepping"):
@@ -539,6 +646,9 @@ class DaggerSession:
             if self._runner.policy_state == "none":
                 return "no policy set"
             if isinstance(cmd, Attempt):
+                refusal = self._correction_refusal(cmd.mode)
+                if refusal is not None:
+                    return refusal
                 if cmd.home is None:
                     self._begin_attempt(cmd, now)
                     return None
@@ -572,6 +682,8 @@ class DaggerSession:
                 self._end_attempt(now, None)
             if self._attempt is not None:
                 self._attempt.result = cmd.result
+                if self._channel is not None:
+                    self._channel.attempt_end(self._attempt.id, cmd.result, self._attempt.loop)
             # Saved or dropped on the next tick, the same way as a take.
             self._save_pending = cmd.result == "very_good"
             self.phase = "saving"
@@ -657,7 +769,27 @@ class DaggerSession:
                 return "not recording"
             self._end_take(save=isinstance(cmd, Save))
             return None
+        if isinstance(cmd, Correction):
+            if phase != "paused":
+                return "not paused"
+            if self._channel is None or self._channel.state in CORRECTION_OFF_STATES:
+                return "correction unavailable on this server"
+            self._channel.configure(cmd.points, cmd.bound, cmd.step, cmd.reset)
+            return None
         return f"unhandled command {type(cmd).__name__}"
+
+    def _correction_refusal(self, mode: CorrectionMode) -> str | None:
+        """Why an attempt in ``mode`` cannot start now, or ``None``."""
+        if mode == "baseline":
+            return None
+        state = self._channel.state if self._channel is not None else None
+        if state in CORRECTION_OFF_STATES:
+            return "correction unavailable on this server"
+        if state == "loading":
+            return "the correction is still loading"
+        if mode == "practice" and state == "read_only":
+            return "another pod of yours is learning this correction; only evaluate here"
+        return None
 
     # ------------------------------------------------------------------ phases
 
@@ -679,60 +811,141 @@ class DaggerSession:
         self.phase = "homing"
         return None
 
-    def _tick_running(self, now: float) -> None:
+    def _tick_policy(self, now: float, record: bool) -> None:
+        """The policy drives (`running`; `attempting` with ``record``, one frame per action played).
+
+        An attempt's actions get the correction's offset as the last step: the action sent,
+        pushed to the history and recorded is the base action plus the applied offset.
+        """
+        attempt = self._attempt if record else None
+        if record and attempt is None:
+            raise RuntimeError("attempting without an attempt")
         action = self._runner.tick(now)
         if self._runner.policy_state == "error":
             # Rejected server or failed request (reported by the worker's BMH_TARGET line).
-            self._runner.suspend()
-            self.phase = "paused"
             self._send(self.hold)
+            if attempt is not None:
+                self._end_attempt(now, "policy_error")
+            else:
+                self._runner.suspend()
+                self.phase = "paused"
             return
+        self._adopt_plan(attempt)
         if action is None:
+            # The first chunk is on its way: hold (and write nothing yet).
             self._send(self.hold)
-        else:
+            self._fire(attempt, None)
+            return
+        if attempt is None:
             self._send(action)
             self._history.push(action)
-        self._runner.fire(self._robot.get_observation)
+            self._runner.fire(self._robot.get_observation)
+            return
+        self._applier.step()
+        sent = self._applier.apply(action)
+        # Observed before the send, and the action recorded is the action sent, as in a take.
+        observation = self._robot.get_observation()
+        self._send(sent)
+        self._history.push(sent)
+        self._count_correction(attempt)
+        self._recorder.add(observation, sent, attempt.task)
+        if self._recorder.frames >= self._max_take_frames:
+            logger.info("attempt %s reached dataset.episode_time_s — judging it", attempt.id)
+            self._end_attempt(now, "time_limit")
+            return
+        # The same observation serves the next request.
+        self._fire(attempt, observation)
+
+    def _adopt_plan(self, attempt: _Attempt | None) -> None:
+        """On the tick a chunk is swapped in, adopt its correction plan (zero when it has none)."""
+        swaps = self._runner.swaps
+        if swaps == self._seen_swaps:
+            return
+        self._seen_swaps = swaps
+        if attempt is None:
+            return  # outside an attempt the offset stays zero
+        points, seq = _plan_of(self._runner.swap_info)
+        if attempt.mode == "baseline":
+            points = [{}]  # the pod answers zero; never apply anything else in a baseline
+        ticks_per_point = self._runner.settings.refetch_after / len(points)
+        try:
+            self._applier.set_plan(points, ticks_per_point, seq)
+        except ValueError as e:
+            logger.warning("correction plan ignored: %s", e)
+            self._applier.set_plan([{}], ticks_per_point, 0)
+
+    def _fire(self, attempt: _Attempt | None, observation: dict[str, Any] | None) -> None:
+        """Request the next chunk when due; inside an attempt with the correction block."""
+
+        def get_observation() -> dict[str, Any]:
+            # A copy: the worker adds `lang` to it (and the adapter pops the block).
+            obs = dict(observation) if observation is not None else self._robot.get_observation()
+            block = self._correction_block(attempt)
+            if block is not None:
+                obs[CORRECTION_KEY] = block
+            return obs
+
+        self._runner.fire(get_observation)
+
+    def _correction_block(self, attempt: _Attempt | None) -> dict[str, Any] | None:
+        """The request block of the running attempt, or ``None`` (no attempt, no correction)."""
+        if attempt is None or self._channel is None or self._channel.state in CORRECTION_OFF_STATES:
+            return None
+        report = self._applier.report()
+        return {
+            "v": 1,
+            "attempt_id": attempt.id,
+            "mode": attempt.mode,
+            "tick": attempt.policy_ticks,
+            "seq": self._applier.seq,
+            "target": report["target"],
+            "offset": report["offset"],
+            "last_action": dict(self._last_sent),
+        }
+
+    def _count_correction(self, attempt: _Attempt) -> None:
+        attempt.policy_ticks += 1
+        largest = self._applier.max_abs()
+        attempt.applied_max = max(attempt.applied_max, largest)
+        if largest > 0 and largest >= CORRECTION_AT_LIMIT * self._correction_bound():
+            attempt.at_limit_ticks += 1
+
+    def _correction_bound(self) -> float:
+        bounds = self._channel.snapshot().get("bounds") if self._channel is not None else None
+        bound = bounds.get("max") if isinstance(bounds, dict) else None
+        if isinstance(bound, (int, float)) and not isinstance(bound, bool) and bound > 0:
+            return min(float(bound), self._cfg.correction_max_offset)
+        return self._cfg.correction_max_offset
 
     def _begin_attempt(self, cmd: Attempt, now: float) -> None:
         self._settle_at_cursor()
         self._recorder.frames = 0
         self._attempt_n += 1
-        self._attempt = _Attempt(id=f"{self._session_id}-{self._attempt_n}", task=cmd.task, t0=now)
+        self._attempt = _Attempt(
+            id=f"{self._session_id}-{self._attempt_n}",
+            task=cmd.task,
+            t0=now,
+            mode=cmd.mode,
+            loop=_loop_of(self._runner.settings),
+        )
+        self._correction_attempt = self._attempt
+        # The offset starts at zero; only a chunk requested from here brings a plan.
+        self._applier.reset()
+        self._seen_swaps = self._runner.swaps
+        if self._channel is not None:
+            self._channel.clear_refused()
         self._runner.resume(self.hold)
         self.phase = "attempting"
-        logger.info('attempt %s: "%s"', self._attempt.id, cmd.task)
-
-    def _tick_attempting(self, now: float) -> None:
-        """The policy drives as in `running`; every tick it plays is a frame of the attempt."""
-        attempt = self._attempt
-        if attempt is None:
-            raise RuntimeError("attempting without an attempt")
-        action = self._runner.tick(now)
-        if self._runner.policy_state == "error":
-            self._send(self.hold)
-            self._end_attempt(now, "policy_error")
-            return
-        if action is None:
-            # The first chunk is on its way: hold, and write nothing yet.
-            self._send(self.hold)
-            self._runner.fire(self._robot.get_observation)
-            return
-        # Observed before the send, and the action recorded is the action sent, as in a take.
-        observation = self._robot.get_observation()
-        self._send(action)
-        self._history.push(action)
-        self._recorder.add(observation, action, attempt.task)
-        if self._recorder.frames >= self._max_take_frames:
-            logger.info("attempt %s reached dataset.episode_time_s — judging it", attempt.id)
-            self._end_attempt(now, "time_limit")
-            return
-        # The same observation serves the next request (a copy: the worker adds `lang` to it).
-        self._runner.fire(lambda: dict(observation))
+        logger.info('attempt %s (%s): "%s"', self._attempt.id, cmd.mode, cmd.task)
 
     def _end_attempt(self, now: float, ended: AttemptEnd | None) -> None:
-        """The policy stops; the robot holds the last action sent (the newest history frame)."""
+        """The policy stops; the robot holds the last action sent (the newest history frame).
+
+        That action already contains the applied offset, so resetting the offset to zero
+        here moves nothing; the next attempt starts at zero and glides up.
+        """
         self._runner.suspend()
+        self._applier.reset()
         if self._attempt is not None:
             self._attempt.seconds = now - self._attempt.t0
             self._attempt.ended = ended
@@ -970,7 +1183,20 @@ class DaggerSession:
                 record_in_s=record_in_s,
                 attempt=attempt,
                 last_attempt=self._last_attempt,
+                correction=self._correction_status(),
             )
+        )
+
+    def _correction_status(self) -> dict[str, object] | None:
+        if self._channel is None:
+            return None
+        stats = self._correction_attempt
+        ticks = stats.policy_ticks if stats is not None else 0
+        return format_correction(
+            self._channel.snapshot(),
+            applied_max=stats.applied_max if stats is not None else 0.0,
+            at_limit_pct=round(100 * stats.at_limit_ticks / ticks) if stats is not None and ticks else 0,
+            seq=self._applier.seq,
         )
 
 
@@ -1013,6 +1239,7 @@ def run_session(
     emit: Callable[[str], None] = _emit_line,
     stop_requested: Callable[[], bool] = lambda: False,
     policy_connect: Callable[[Any], Any] | None = None,
+    correction_connect: Callable[[Any, int], Any] | None = None,
     clock: Callable[[], float] = time.perf_counter,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
@@ -1027,6 +1254,8 @@ def run_session(
         stop_requested: Polled every tick; ``True`` finishes the session (signals).
         policy_connect: Opens a policy client for a target; default is the policy
             client's `_connect_policy`. Tests pass a fake.
+        correction_connect: Opens the correction channel's client for an endpoint; default
+            a `PolicyClient`. Tests pass a fake.
         clock: Monotonic clock in seconds.
         sleep: Waits out the rest of a tick.
 
@@ -1035,10 +1264,11 @@ def run_session(
         with an ``ERROR`` line once everything is cleaned up).
     """
     # Heavy imports (torch via lerobot.datasets, cv2) only here, after argument errors.
+    from bmh.dagger.correction_channel import CorrectionChannel
+    from bmh.dagger.correction_link import CorrectionAdapter, CorrectionClient
     from bmh.dagger.policy_runner import PolicyRunner
     from bmh.dagger.recorder import TakeRecorder, open_dataset
     from bmh.scripts.bmh_policy_client import (
-        BiSoBimanualAdapter,
         BmhInferenceConfig,
         _connect_policy,
         _initial_loop_settings,
@@ -1050,6 +1280,7 @@ def run_session(
 
     error: BaseException | None = None
     runner: PolicyRunner | None = None
+    channel: CorrectionChannel | None = None
     try:
         dataset = open_dataset(cfg.dataset, robot)
         with VideoEncodingManager(dataset):
@@ -1064,14 +1295,25 @@ def run_session(
                     cfg.dataset.fps,
                     cfg.control_fps,
                 )
-                adapter = BiSoBimanualAdapter(
+                # The adapter and client wrappers carry the correction block and plan
+                # (`bmh/dagger/correction_link.py`); without a block they behave as the
+                # policy client's.
+                adapter = CorrectionAdapter(
                     None, jpeg_quality=cfg.jpeg_quality, joint_names=list(robot.action_features.keys())
                 )
 
                 def connect(target: Any) -> Any:
                     if policy_connect is not None:
-                        return policy_connect(target)
-                    return _connect_policy(target, adapter, cfg.probe_timeout_ms, cfg.timeout_ms)
+                        return CorrectionClient(policy_connect(target))
+                    return CorrectionClient(
+                        _connect_policy(target, adapter, cfg.probe_timeout_ms, cfg.timeout_ms)
+                    )
+
+                channel = (
+                    CorrectionChannel(timeout_ms=cfg.correction_timeout_ms, make_client=correction_connect)
+                    if correction_connect is not None
+                    else CorrectionChannel(timeout_ms=cfg.correction_timeout_ms)
+                )
 
                 loop_watcher = LoopFileWatcher(Path(cfg.loop_file).expanduser()) if cfg.loop_file else None
                 settings = _initial_loop_settings(loop_watcher, BmhInferenceConfig(robot=cfg.robot))
@@ -1092,6 +1334,7 @@ def run_session(
                     stiffen=lambda: _stiffen_motors(robot),
                     loop_watcher=loop_watcher,
                     stop_requested=stop_requested,
+                    channel=channel,
                 )
                 session.start(_present_pose(robot), clock())
                 session.run(clock, sleep)
@@ -1107,6 +1350,8 @@ def run_session(
     finally:
         if runner is not None:
             runner.close()
+        if channel is not None:
+            channel.close()  # after the last attempt end went out
         for name, device in (("robot", robot), ("leader", teleop)):
             if device is None:
                 continue  # no leader in a practice session
