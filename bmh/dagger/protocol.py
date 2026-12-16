@@ -22,6 +22,9 @@
     {"id": 13, "cmd": "jitter", "pose": {"left_head_pan.pos": 3.2, "left_head_tilt.pos": -11.5}}
     {"id": 14, "cmd": "relax"}
     {"id": 15, "cmd": "hold"}
+    {"id": 16, "cmd": "attempt", "task": "put the cube in the bowl",
+     "home": {"left_shoulder_pan.pos": 0.0}}
+    {"id": 17, "cmd": "outcome", "result": "very_good"}
 
 ``assist`` switches the leader assist (the leader arms pull lightly toward the pose the
 robot holds) on or off, or changes its torque, during a take-over; ``align`` sets it at the
@@ -31,6 +34,11 @@ start of one.
 paused; the rest of the robot holds. ``relax`` turns the torque off on every motor while
 paused, so the arms can be moved by hand. ``hold`` turns it back on where the arms are
 now and pauses there.
+
+``attempt`` starts one practice attempt: the policy drives (from the Home pose when ``home``
+is given; the robot ramps there first) and every policy tick is written as a frame.
+``outcome`` judges it: ``very_good`` keeps it as an episode, ``failure``, ``success`` and
+``discard`` drop its frames; the status's ``last_attempt`` reports it either way.
 
 stdin rather than a polled file (the policy client's control file) because these are
 events, not a desired state: two of them inside one tick must both arrive, in order. The
@@ -47,6 +55,10 @@ of leaving a policy running unsupervised.
     BMH_DAGGER {"phase": "aligning", "policy": "ready", "history": 412, "cursor": 0,
                 "episodes": 3, "hold": {...}, "align": {...}, "take": {"frames": 0}}
     BMH_DAGGER {"phase": "settling", ..., "take": {"frames": 0, "record_in_s": 2.35}}
+    BMH_DAGGER {"phase": "judging", ..., "attempt": {"id": "7c1e9a04-2", "frames": 412,
+                "seconds": 13.9, "ended": "pause"}}
+    BMH_DAGGER {"phase": "paused", ..., "last_attempt": {"id": "7c1e9a04-2",
+                "result": "very_good", "episode": 3, "frames": 412}}
     ERROR <message>
 
 These lines are printed, not logged: the process's log goes to stderr, and a log line of
@@ -80,12 +92,18 @@ Phase = Literal[
     "settling",
     "recording",
     "saving",
+    "attempting",
+    "judging",
     "jittering",
     "relaxed",
     "finishing",
 ]
 PolicyState = Literal["none", "connecting", "ready", "error"]
 AssistState = Literal["off", "on", "unavailable"]
+AttemptResult = Literal["failure", "success", "very_good", "discard"]
+ATTEMPT_RESULTS: tuple[AttemptResult, ...] = ("failure", "success", "very_good", "discard")
+# Why an attempt went to `judging` before its outcome came.
+AttemptEnd = Literal["pause", "policy_error", "time_limit"]
 
 # Range of `assist_torque_pct`: percent of a servo's full torque, so 10 is a `Torque_Limit`
 # of 100. 20 % is what the leader arms were bench-tested with (2026-11-12); the leader host
@@ -213,6 +231,23 @@ class Hold:
     id: int
 
 
+@dataclass(frozen=True)
+class Attempt:
+    """Let the policy make one recorded practice attempt, from ``home`` (ramped to first) if given."""
+
+    id: int
+    task: str
+    home: Mapping[str, float] | None = None
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """Judge the attempt: ``very_good`` keeps it as an episode, the other results drop it."""
+
+    id: int
+    result: AttemptResult
+
+
 Command = (
     Policy
     | Run
@@ -229,6 +264,8 @@ Command = (
     | Jitter
     | Relax
     | Hold
+    | Attempt
+    | Outcome
 )
 
 
@@ -293,9 +330,9 @@ def _assist_torque_pct(data: Mapping[str, object]) -> int:
     return value
 
 
-def _pose(value: object) -> dict[str, float]:
+def _pose(value: object, name: str = "pose") -> dict[str, float]:
     if not isinstance(value, dict) or not value:
-        raise ValueError("'pose' must be a non-empty object of joint positions")
+        raise ValueError(f"'{name}' must be a non-empty object of joint positions")
     pose: dict[str, float] = {}
     for key, position in value.items():
         if (
@@ -303,9 +340,18 @@ def _pose(value: object) -> dict[str, float]:
             or not isinstance(position, (int, float))
             or not math.isfinite(position)
         ):
-            raise ValueError(f"'pose' position for {key!r} must be a finite number, got {position!r}")
+            raise ValueError(f"'{name}' position for {key!r} must be a finite number, got {position!r}")
         pose[str(key)] = float(position)
     return pose
+
+
+def _attempt_result(data: Mapping[str, object]) -> AttemptResult:
+    value = data.get("result")
+    for result in ATTEMPT_RESULTS:
+        if value == result:
+            return result
+    allowed = ", ".join(repr(result) for result in ATTEMPT_RESULTS)
+    raise ValueError(f"'result' must be one of {allowed}, got {value!r}")
 
 
 def parse_command(line: str) -> Command:
@@ -316,7 +362,8 @@ def parse_command(line: str) -> Command:
             non-integer ``id``, an unknown ``cmd``, or a field of the command with the
             wrong type or range (``cursor`` not an int >= 0, ``pose`` not a non-empty map
             of finite numbers, ``assist_torque_pct`` outside 1..20, an empty ``task``,
-            a missing ``policy_host`` / ``lang_instruction``, a port outside 1..65535).
+            a missing ``policy_host`` / ``lang_instruction``, a port outside 1..65535, an
+            attempt's ``home`` that is not such a map either, an unknown ``result``).
     """
     try:
         data = json.loads(line)
@@ -365,6 +412,15 @@ def parse_command(line: str) -> Command:
             assist=_flag(data, "assist", False),
             assist_torque_pct=_assist_torque_pct(data),
         )
+    if cmd == "attempt":
+        home = data.get("home")
+        return Attempt(
+            id=command_id,
+            task=_text(data, "task"),
+            home=None if home is None else _pose(home, "home"),
+        )
+    if cmd == "outcome":
+        return Outcome(command_id, _attempt_result(data))
     raise ValueError(f"unknown cmd {cmd!r}")
 
 
@@ -407,6 +463,23 @@ def format_align(
     }
 
 
+def format_attempt(
+    attempt_id: str, frames: int, seconds: float, ended: AttemptEnd | None = None
+) -> dict[str, object]:
+    """The ``attempt`` object of a status line: ``seconds`` 2 decimals, ``ended`` once judging."""
+    attempt: dict[str, object] = {"id": attempt_id, "frames": frames, "seconds": round(float(seconds), 2)}
+    if ended is not None:
+        attempt["ended"] = ended
+    return attempt
+
+
+def format_last_attempt(
+    attempt_id: str, result: AttemptResult, episode: int | None, frames: int
+) -> dict[str, object]:
+    """The ``last_attempt`` object: ``episode`` is the saved episode's index, else ``None``."""
+    return {"id": attempt_id, "result": result, "episode": episode, "frames": frames}
+
+
 def format_status(
     phase: Phase,
     policy: PolicyState,
@@ -418,6 +491,8 @@ def format_status(
     align: Mapping[str, object] | None = None,
     take_frames: int | None = None,
     record_in_s: float | None = None,
+    attempt: Mapping[str, object] | None = None,
+    last_attempt: Mapping[str, object] | None = None,
 ) -> str:
     """One ``BMH_DAGGER {json}`` line; keys in this fixed order, optional ones left out.
 
@@ -432,6 +507,8 @@ def format_status(
         take_frames: Frames in the running take (from aligning to saving).
         record_in_s: Seconds until the take's first frame is written (while settling),
             2 decimals; goes into the ``take`` object.
+        attempt: `format_attempt` output (from attempting to saving).
+        last_attempt: `format_last_attempt` output of the last judged attempt.
     """
     payload: dict[str, object] = {
         "phase": phase,
@@ -449,6 +526,10 @@ def format_status(
         if record_in_s is not None:
             take["record_in_s"] = round(float(record_in_s), 2)
         payload["take"] = take
+    if attempt is not None:
+        payload["attempt"] = dict(attempt)
+    if last_attempt is not None:
+        payload["last_attempt"] = dict(last_attempt)
     return STATUS_PREFIX + json.dumps(payload)
 
 

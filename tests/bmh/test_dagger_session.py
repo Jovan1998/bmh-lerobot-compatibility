@@ -7,7 +7,8 @@ robot on which tick. The takes are written through the real `TakeRecorder` into 
 `LeRobotDataset` in a temp dir and read back from disk.
 
 `run_session` (set-up, the loop, the clean-up) is run end to end for the paths that must
-never lose data: stdin EOF, a stop signal, and a hardware error after an episode was saved.
+never lose data: stdin EOF, a stop signal, and a hardware error after an episode was saved;
+and once as a practice session without a leader, on the real policy runner.
 
 Needs the `dataset` extra like `test_bmh_record.py`; skipped otherwise.
 """
@@ -15,6 +16,7 @@ Needs the `dataset` extra like `test_bmh_record.py`; skipped otherwise.
 import glob
 import json
 import queue
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -217,6 +219,8 @@ class _Rig:
         control_fps: int = 60,
         episode_time_s: float = 600,
         leader: _Leader | None = None,
+        with_leader: bool = True,
+        session_id: str | None = "5e5510a1",
         **cfg,
     ):
         self.root = tmp_path / "recording-staging"
@@ -238,7 +242,8 @@ class _Rig:
             **cfg,
         )
         self.robot = _Robot()
-        self.leader = leader if leader is not None else _Leader()
+        # No leader: a practice session.
+        self.leader = (leader if leader is not None else _Leader()) if with_leader else None
         self.runner = _Runner()
         self.dataset = open_dataset(self.cfg.dataset, self.robot)
         self.recorder = TakeRecorder(self.dataset)
@@ -260,6 +265,7 @@ class _Rig:
             relax=self._relax,
             stiffen=self._stiffen,
             stop_requested=lambda: self.stop,
+            session_id=session_id,
         )
         self.session.start(dict(START), self.now)
 
@@ -319,6 +325,13 @@ class _Rig:
         assert self.do("run")["ok"]  # this tick already plays action 1
         self.tick(ticks - 1)
         assert self.do("pause")["ok"]
+
+    def attempt(self, ticks: int, **fields) -> None:
+        """Set a policy if there is none, start an attempt, let it play `ticks` actions."""
+        if self.runner.policy_state == "none":
+            assert self.do("policy", policy_host="h", policy_port=5555, lang_instruction=TASK)["ok"]
+        assert self.do("attempt", task=TASK, **fields)["ok"]  # this tick already plays action 1
+        self.tick(ticks - 1)
 
     def finalize(self) -> LeRobotDatasetMetadata:
         with VideoEncodingManager(self.dataset):
@@ -1052,6 +1065,284 @@ def test_finish_while_settling_writes_nothing(settle_rig):
     assert settle_rig.finalize().total_episodes == 0
 
 
+# --------------------------------------------------------------------------- practice attempts
+
+ATTEMPT_1 = "5e5510a1-1"  # the rig's session id, first attempt
+
+
+def test_an_attempt_needs_a_policy(rig):
+    assert rig.do("attempt", task=TASK) == {"id": 1, "ok": False, "error": "no policy set"}
+    assert rig.do("attempt", task=TASK, home=_pose(0.0))["error"] == "no policy set"
+    assert rig.session.phase == "paused"
+
+
+def test_an_attempt_writes_one_frame_per_policy_tick(rig):
+    rig.attempt(10)
+    assert rig.session.phase == "attempting"
+    assert rig.runner.resumed_at == [START]
+    assert rig.robot.sent[-10:] == [_pose(100.0 + n) for n in range(1, 11)]
+    assert rig.recorder.frames == 10
+    assert len(rig.session.history) == 11  # the start pose + 10 actions, as a run
+    assert rig.do("outcome", result="very_good")["ok"]
+    rig.tick()
+    rig.finalize()
+    frames = rig.frames()
+    assert [action[0] for action in frames["action"]] == [100.0 + n for n in range(1, 11)]
+    # Each frame observes the robot before its action went out: the start pose, then the previous action.
+    assert list(frames["observation.state"].iloc[0]) == [START[key] for key in JOINTS]
+    assert [state[0] for state in frames["observation.state"].iloc[1:]] == [100.0 + n for n in range(1, 10)]
+
+
+def test_the_status_reports_the_running_attempt(rig):
+    rig.attempt(20)
+    assert rig.statuses()[-1] == {  # the 2 Hz line, 15 ticks after the attempt started
+        "phase": "attempting",
+        "policy": "ready",
+        "history": 17,
+        "cursor": 0,
+        "episodes": 0,
+        "attempt": {"id": ATTEMPT_1, "frames": 16, "seconds": 0.5},
+    }
+
+
+def test_an_attempt_records_nothing_before_the_first_chunk(rig):
+    rig.runner.stall = True
+    rig.attempt(5)
+    assert rig.session.phase == "attempting"
+    assert rig.recorder.frames == 0
+    assert rig.robot.sent[-5:] == [START] * 5
+    assert len(rig.session.history) == 1
+    rig.runner.stall = False
+    rig.tick(3)
+    assert rig.recorder.frames == 3
+    assert rig.robot.sent[-3:] == [_pose(101.0), _pose(102.0), _pose(103.0)]
+
+
+def test_an_attempt_with_home_ramps_there_first_and_starts_on_arrival(rig):
+    rig.policy_run(5)  # holds 105
+    sent = len(rig.robot.sent)
+    assert rig.do("attempt", task=TASK, home=_pose(0.0))["ok"]
+    assert rig.session.phase == "homing"
+    assert rig.robot.sent[sent] == _pose(105.0)  # the ramp starts at the hold pose
+    for _ in range(100):
+        if rig.session.phase != "homing":
+            break
+        rig.tick()
+    assert rig.session.phase == "attempting"
+    assert rig.runner.resumed_at[-1] == _pose(0.0)
+    assert rig.recorder.frames == 0  # the arrival tick only finished the ramp
+    homing = [s for s in rig.statuses() if s["phase"] == "homing"]
+    assert homing and not any("attempt" in s for s in homing)
+    rig.tick(3)
+    assert rig.recorder.frames == 3
+    assert rig.robot.sent[-3:] == [_pose(106.0), _pose(107.0), _pose(108.0)]
+    rig.do("outcome", result="very_good")
+    rig.tick()
+    rig.finalize()
+    assert list(rig.frames()["observation.state"].iloc[0]) == [0.0] * len(JOINTS)
+
+
+def test_pause_during_the_home_ramp_cancels_the_attempt(rig):
+    rig.policy_run(5)
+    rig.do("attempt", task=TASK, home=_pose(0.0))
+    rig.tick(10)
+    assert rig.do("pause")["ok"]
+    assert rig.session.phase == "paused"
+    resumed = len(rig.runner.resumed_at)
+    assert rig.do("home", pose=_pose(0.0))["ok"]  # a later Home move starts no attempt
+    rig.tick(100)
+    assert rig.session.phase == "paused"
+    assert len(rig.runner.resumed_at) == resumed
+    assert rig.recorder.frames == 0
+    assert not any("attempt" in s for s in rig.statuses())
+    rig.attempt(1)
+    assert rig.statuses()[-1]["attempt"]["id"] == ATTEMPT_1  # the cancelled one took no number
+
+
+def test_an_attempt_home_with_no_joint_of_this_robot_is_refused(rig):
+    rig.do("policy", policy_host="h", policy_port=1, lang_instruction=TASK)
+    ack = rig.do("attempt", task=TASK, home={"other.pos": 1.0})
+    assert ack["error"] == "the Home position names no joint of this robot"
+    assert rig.session.phase == "paused"
+    assert rig.runner.resumed_at == []
+
+
+def test_pause_judges_the_attempt_and_holds_the_last_action(rig):
+    rig.attempt(5)
+    assert rig.do("pause")["ok"]
+    assert rig.session.phase == "judging"
+    assert not rig.runner.active
+    rig.tick(30)
+    assert rig.robot.sent[-31:] == [_pose(105.0)] * 31  # the pause tick holds too
+    assert rig.recorder.frames == 5  # pending until the outcome
+    judging = [s for s in rig.statuses() if s["phase"] == "judging"]
+    assert len(judging) == 3  # the pause tick's, then 2 Hz
+    assert judging[-1] == {
+        "phase": "judging",
+        "policy": "ready",
+        "history": 6,
+        "cursor": 0,
+        "episodes": 0,
+        "attempt": {"id": ATTEMPT_1, "frames": 5, "seconds": 0.17, "ended": "pause"},
+    }
+    assert judging[0]["attempt"] == judging[-1]["attempt"]  # the seconds stop with the policy
+
+
+def test_a_policy_error_judges_the_attempt(rig):
+    rig.do("policy", policy_host="h", policy_port=1, lang_instruction=TASK)
+    rig.runner.fail_at = 3
+    rig.do("attempt", task=TASK)
+    rig.tick(5)
+    assert rig.session.phase == "judging"
+    assert not rig.runner.active
+    assert rig.robot.sent[-1] == _pose(103.0)
+    assert rig.recorder.frames == 3
+    status = rig.statuses()[-1]
+    assert status["policy"] == "error"
+    assert status["attempt"]["ended"] == "policy_error"
+
+
+def test_the_time_limit_judges_the_attempt(tmp_path):
+    rig = _Rig(tmp_path, episode_time_s=1)
+    rig.attempt(40)
+    assert rig.session.phase == "judging"
+    assert rig.recorder.frames == 30
+    assert rig.robot.sent[-1] == _pose(130.0)
+    assert rig.statuses()[-1]["attempt"]["ended"] == "time_limit"
+    assert rig.do("outcome", result="very_good")["ok"]
+    rig.tick()
+    assert rig.finalize().total_frames == 30
+
+
+def test_an_outcome_while_attempting_stops_the_policy_first(rig):
+    rig.attempt(5)
+    assert rig.do("outcome", result="very_good")["ok"]
+    assert not rig.runner.active
+    assert rig.session.phase == "saving"
+    assert rig.robot.sent[-1] == _pose(105.0)
+    status = rig.statuses()[-1]
+    assert status["phase"] == "saving"
+    assert status["attempt"] == {"id": ATTEMPT_1, "frames": 5, "seconds": 0.17}  # not `ended`
+    assert "take" not in status
+    rig.tick()
+    assert rig.session.phase == "paused"
+    assert rig.statuses()[-1]["last_attempt"] == {
+        "id": ATTEMPT_1,
+        "result": "very_good",
+        "episode": 0,
+        "frames": 5,
+    }
+
+
+def test_very_good_saves_the_attempt_as_an_episode_and_reports_its_index(rig):
+    _start_take(rig, _pose(105.0))
+    rig.tick(20)
+    rig.do("save")
+    rig.tick(2)
+    assert rig.recorder.episodes == 1
+    rig.attempt(10)
+    rig.do("pause")
+    assert rig.do("outcome", result="very_good")["ok"]
+    rig.tick()
+    last = rig.statuses()[-1]
+    assert (last["phase"], last["episodes"]) == ("paused", 2)
+    assert last["last_attempt"] == {"id": ATTEMPT_1, "result": "very_good", "episode": 1, "frames": 10}
+    assert "attempt" not in last
+    assert list(last)[-1] == "last_attempt"
+
+    rig.attempt(3)  # the last judged attempt is reported until the next one is judged
+    status = rig.statuses()[-1]
+    assert (status["attempt"]["id"], status["last_attempt"]["id"]) == ("5e5510a1-2", ATTEMPT_1)
+    meta = rig.finalize()  # the second attempt is still pending: dropped
+    assert meta.total_episodes == 2
+    frames = rig.frames()
+    assert list(frames[frames["episode_index"] == 1]["action"].map(lambda a: a[0])) == [
+        100.0 + n for n in range(6, 16)
+    ]
+
+
+@pytest.mark.parametrize("result", ["success", "failure", "discard"])
+def test_other_results_write_nothing_and_report_no_episode(rig, result):
+    rig.attempt(10)
+    rig.do("pause")
+    assert rig.do("outcome", result=result)["ok"]
+    rig.tick()
+    last = rig.statuses()[-1]
+    assert (last["phase"], last["episodes"]) == ("paused", 0)
+    assert last["last_attempt"] == {"id": ATTEMPT_1, "result": result, "episode": None, "frames": 10}
+    assert rig.recorder.frames == 0
+    assert rig.session.hold == _pose(110.0)
+    assert rig.finalize().total_episodes == 0
+
+
+def test_attempting_ticks_at_the_policy_period_and_follows_the_speed(rig):
+    rig.attempt(2)
+    assert rig.session.period_s() == pytest.approx(1 / 30)
+    rig.runner.apply_settings(LoopSettings(seq=1, action_horizon=8, refetch_after=3, speed_pct=150))
+    assert rig.session.period_s() == pytest.approx(1 / 45)
+    rig.do("pause")
+    assert rig.session.phase == "judging"
+    assert rig.session.period_s() == pytest.approx(1 / 30)
+
+
+def test_finish_right_after_very_good_still_saves_the_attempt(rig):
+    rig.attempt(10)
+    rig.cmd("outcome", result="very_good")
+    rig.cmd("finish")  # same tick: the save has not run yet
+    assert rig.tick() is False
+    assert rig.recorder.episodes == 1
+    assert rig.statuses()[-1]["last_attempt"]["episode"] == 0
+    assert rig.finalize().total_frames == 10
+
+
+def test_finish_while_judging_drops_the_attempt(rig):
+    rig.attempt(10)
+    rig.do("pause")
+    rig.cmd("finish")
+    assert rig.tick() is False
+    assert rig.recorder.frames == 10  # still pending: `run_session` discards it
+    assert "last_attempt" not in rig.statuses()[-1]
+    assert rig.finalize().total_episodes == 0
+
+
+def test_attempt_ids_are_the_session_id_and_a_running_number(tmp_path):
+    rig = _Rig(tmp_path, session_id=None)  # drawn by the session
+    ids = []
+    for _ in range(3):
+        rig.attempt(2)
+        ids.append(rig.statuses()[-1]["attempt"]["id"])
+        rig.do("outcome", result="discard")
+        rig.tick()
+    assert all(re.fullmatch(r"[0-9a-f]{8}-\d+", attempt_id) for attempt_id in ids)
+    assert [attempt_id.split("-")[1] for attempt_id in ids] == ["1", "2", "3"]
+    assert len({attempt_id.split("-")[0] for attempt_id in ids}) == 1
+    assert rig.statuses()[-1]["last_attempt"]["id"] == ids[-1]
+
+
+@pytest.fixture
+def practice_rig(tmp_path) -> _Rig:
+    return _Rig(tmp_path, with_leader=False)
+
+
+def test_a_session_without_a_leader_runs_attempts_and_refuses_the_take_over(practice_rig):
+    rig = practice_rig
+    assert rig.lines[0] == "DAGGER_READY"
+    no_leader = "this session has no leader"
+    assert rig.do("align", task=TASK)["error"] == no_leader
+    assert rig.do("assist", assist=True)["error"] == no_leader
+    assert rig.do("record")["error"] == "not aligning"
+    rig.attempt(5)
+    assert rig.do("align", task=TASK)["error"] == no_leader
+    assert rig.session.phase == "attempting"
+    rig.do("outcome", result="very_good")
+    rig.tick()
+    assert rig.do("run")["ok"]
+    assert rig.do("align", task=TASK)["error"] == no_leader
+    assert rig.session.phase == "running"  # the policy keeps driving
+    assert rig.do("pause")["ok"]
+    assert rig.finalize().total_episodes == 1
+
+
 # --------------------------------------------------------------------------- refusals / end
 
 
@@ -1089,12 +1380,47 @@ def test_finish_while_settling_writes_nothing(settle_rig):
         (["relax"], "jitter", {"pose": {"left_head_pan.pos": 1.0}}, "not paused"),
         (["relax"], "relax", {}, "not paused"),
         (["relax"], "pause", {}, "nothing to pause"),
+        ([], "outcome", {"result": "very_good"}, "no attempt to judge"),
+        (["policy", "run"], "outcome", {"result": "success"}, "no attempt to judge"),
+        (["align"], "outcome", {"result": "success"}, "no attempt to judge"),
+        (["policy", "run"], "attempt", {"task": "x"}, "not paused"),
+        (["align"], "attempt", {"task": "x"}, "not paused"),
+        (["relax"], "attempt", {"task": "x"}, "not paused"),
+        (["policy", "attempt"], "attempt", {"task": "x"}, "not paused"),
+        (["policy", "attempt"], "run", {}, "not paused"),
+        (["policy", "attempt"], "step", {"cursor": 1}, "not paused"),
+        (["policy", "attempt"], "home", {"pose": {JOINTS[0]: 0.0}}, "not paused"),
+        (["policy", "attempt"], "align", {"task": "x"}, "not paused or running"),
+        (["policy", "attempt"], "jitter", {"pose": {"left_head_pan.pos": 1.0}}, "not paused"),
+        (["policy", "attempt"], "relax", {}, "not paused"),
+        (["policy", "attempt"], "save", {}, "not recording"),
+        (
+            ["policy", "attempt"],
+            "policy",
+            {"policy_host": "h", "policy_port": 1, "lang_instruction": "x"},
+            "not during an attempt",
+        ),
+        (["policy", "attempt", "pause"], "pause", {}, "nothing to pause"),
+        (["policy", "attempt", "pause"], "run", {}, "not paused"),
+        (["policy", "attempt", "pause"], "attempt", {"task": "x"}, "not paused"),
+        (["policy", "attempt", "pause"], "step", {"cursor": 1}, "not paused"),
+        (["policy", "attempt", "pause"], "align", {"task": "x"}, "not paused or running"),
+        (["policy", "attempt", "pause"], "relax", {}, "not paused"),
+        (["policy", "attempt", "pause"], "discard", {}, "not recording"),
+        (["policy", "attempt", "pause"], "cancel", {}, "nothing to cancel"),
+        (
+            ["policy", "attempt", "pause"],
+            "policy",
+            {"policy_host": "h", "policy_port": 1, "lang_instruction": "x"},
+            "not during an attempt",
+        ),
     ],
 )
 def test_a_command_in_the_wrong_phase_is_refused_not_queued(rig, setup, cmd, fields, error):
     presets = {
         "policy": {"policy_host": "h", "policy_port": 1, "lang_instruction": TASK},
         "align": {"task": TASK, "auto_start": False},
+        "attempt": {"task": TASK},
     }
     for step in setup:
         assert rig.do(step, **presets.get(step, {}))["ok"]
@@ -1256,6 +1582,25 @@ def test_config_rejects_a_control_rate_that_is_no_multiple_of_the_dataset_fps(tm
         load_dagger_config(path)
 
 
+@pytest.mark.parametrize("teleop", ["missing", None])
+def test_config_without_a_leader_is_a_practice_session(tmp_path, teleop):
+    data: dict = {
+        "robot": {
+            "type": "bi_so_follower",
+            "left_arm_config": {"port": "a"},
+            "right_arm_config": {"port": "b"},
+        },
+        "dataset": {"repo_id": "local/x", "fps": 30},
+    }
+    if teleop != "missing":
+        data["teleop"] = teleop
+    path = tmp_path / "practice.json"
+    path.write_text(json.dumps(data))
+    cfg = load_dagger_config(path)
+    assert cfg.teleop is None
+    assert cfg.robot.type == "bi_so_follower"
+
+
 # --------------------------------------------------------------------------- run_session
 
 
@@ -1278,9 +1623,10 @@ class _Stream:
 class _Script:
     """Virtual clock for `run_session`: each sleep is one tick and may feed stdin a line."""
 
-    def __init__(self, stream: _Stream, steps: dict[int, str | None]):
+    def __init__(self, stream: _Stream, steps: dict[int, str | None], pace_s: float = 0.0):
         self.stream = stream
         self.steps = steps
+        self.pace_s = pace_s
         self.now = 0.0
         self.ticks = 0
 
@@ -1288,14 +1634,17 @@ class _Script:
         return self.now
 
     def sleep(self, seconds: float) -> None:
+        import time
+
         self.now += seconds
         self.ticks += 1
         if self.ticks in self.steps:
             self.stream.lines.put(self.steps[self.ticks])
             # Let the reader thread hand the line over before the next tick drains.
-            import time
-
             time.sleep(0.05)
+        elif self.pace_s:
+            # Real time for the real inference worker to answer between ticks.
+            time.sleep(self.pace_s)
         assert self.ticks < 5000, "the session never ended"
 
 
@@ -1332,10 +1681,12 @@ def _run(
     steps: dict[int, str | None],
     stop_after: int | None = None,
     leader: _Leader | None = None,
+    with_leader: bool = True,
+    pace_s: float = 0.0,
 ):
     stream = _Stream()
-    script = _Script(stream, steps)
-    leader = leader if leader is not None else _Leader()
+    script = _Script(stream, steps, pace_s)
+    leader = (leader if leader is not None else _Leader()) if with_leader else None
     lines: list[str] = []
     code = run_session(
         _session_cfg(tmp_path),
@@ -1385,6 +1736,42 @@ def test_a_hardware_error_still_finalizes_and_exits_1(tmp_path):
     assert meta.total_episodes == 1
     assert list(meta.tasks.index) == [TASK]
     assert (robot.disconnected, leader.disconnected) == (1, 1)
+
+
+def test_a_practice_session_without_a_leader_keeps_a_saved_attempt_through_a_stop_signal(
+    tmp_path, monkeypatch
+):
+    from bmh.scripts.bmh_policy_client import BiSoBimanualAdapter
+
+    # The real policy runner and inference worker, with a server that always answers 16 steps.
+    monkeypatch.setattr(
+        BiSoBimanualAdapter, "get_action", lambda self, obs: [_pose(200.0 + i) for i in range(16)]
+    )
+    robot = _Robot()
+    steps = {
+        3: _cmd(1, "policy", policy_host="h", policy_port=5555, lang_instruction=TASK),
+        8: _cmd(2, "align", task=TASK),
+        12: _cmd(3, "attempt", task=TASK),
+        60: _cmd(4, "outcome", result="very_good"),
+        70: _cmd(5, "attempt", task=TASK),  # still attempting at the stop signal: dropped
+    }
+    code, lines, leader, meta = _run(tmp_path, robot, steps, stop_after=100, with_leader=False, pace_s=0.002)
+    assert code == 0 and leader is None
+    acks = [json.loads(line[len(ACK_PREFIX) :]) for line in lines if line.startswith(ACK_PREFIX)]
+    assert acks == [
+        {"id": 1, "ok": True},
+        {"id": 2, "ok": False, "error": "this session has no leader"},
+        {"id": 3, "ok": True},
+        {"id": 4, "ok": True},
+        {"id": 5, "ok": True},
+    ]
+    statuses = [json.loads(line[len(STATUS_PREFIX) :]) for line in lines if line.startswith(STATUS_PREFIX)]
+    last = statuses[-1]
+    assert last["phase"] == "finishing"
+    assert last["last_attempt"]["result"] == "very_good" and last["last_attempt"]["episode"] == 0
+    assert meta.total_episodes == 1
+    assert meta.total_frames == last["last_attempt"]["frames"] > 0
+    assert robot.disconnected == 1
 
 
 def test_a_hardware_error_while_the_assist_pulls_releases_the_leader(tmp_path):

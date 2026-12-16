@@ -330,7 +330,9 @@ stops the replay where the robot is.
 `bmh-dagger --config <file.json>` (`bmh/scripts/bmh_dagger.py`, logic in `bmh/dagger/`) runs a
 **DAgger session**: a policy drives the robot, the operator pauses it, optionally rewinds the
 robot along the motion it just made, takes over with the leader arms and finishes the task.
-Only that correction is recorded, as one episode per take-over.
+Only that correction is recorded, as one episode per take-over. The same process also runs
+**practice attempts**: the policy drives one attempt at a time, every policy tick is recorded,
+and the operator's verdict decides whether it is kept (see "Practice attempts" below).
 
 One process owns the robot for the whole session, because `bmh-policy-client` and `bmh-record`
 both need the serial ports and the cameras and take ~10 s to start. It connects follower,
@@ -342,7 +344,8 @@ the policy client as they are, and its chunk swap / refetch logic is ported into
 
 **Config.** `robot`, `teleop` and `dataset` are exactly the blocks of `bmh-record`, so the
 staging dataset has the features of a recording staging dataset and the app's converter merges
-it unchanged:
+it unchanged. `teleop` is optional: without it (or with `null`) the session is a practice
+session with no leader, in which only the robot connects and `align` / `assist` are refused.
 
 ```json
 {
@@ -374,13 +377,15 @@ it unchanged:
 | Phase | Robot | Leaves on |
 | --- | --- | --- |
 | `connecting` | not connected yet | both sides connected: `paused` (prints `DAGGER_READY`) |
-| `paused` | holds `history[cursor]` | `run`, `step`, `home`, `align`, `jitter`, `relax`, `finish` |
+| `paused` | holds `history[cursor]` | `run`, `step`, `home`, `align`, `attempt`, `jitter`, `relax`, `finish` |
 | `running` | policy chunks through look-ahead and smoothing | `pause`, `align`; a policy error: `paused` |
-| `stepping` | one history frame per tick toward the cursor | arrival: `paused`; `pause`, `run`, `step`, `home`, `align` |
-| `homing` | smoothstep ramp to the Home pose | arrival: `paused` (the history restarts there); `pause` |
+| `stepping` | one history frame per tick toward the cursor | arrival: `paused`; `pause`, `run`, `step`, `home`, `align`, `attempt` |
+| `homing` | smoothstep ramp to the Home pose | arrival: `paused` (the history restarts there), or `attempting` after an `attempt` with `home`; `pause` (cancels that attempt) |
 | `aligning` | holds; reads the leader, reports `leader - hold` | aligned for `align_hold_s` with `auto_start`, or `record`: `settling`; `cancel`: `paused` |
 | `settling` | follows the leader (blended in), writes nothing | `takeover_settle_s` later: `recording`; `cancel`: `paused` (holds where the leader took it) |
 | `recording` | follows the leader, writes frames | `save` / `discard`, or `dataset.episode_time_s` reached: `saving` |
+| `attempting` | policy chunks as in `running`, one frame written per policy tick | `outcome`: `saving`; `pause`, a policy error, or `dataset.episode_time_s` reached: `judging` |
+| `judging` | policy stopped, holds the last action sent; the frames are pending | `outcome`: `saving`; `finish`: the frames are dropped |
 | `saving` | servos keep their last goal (the loop blocks in `save_episode`) | done: `paused` |
 | `jittering` | smoothstep ramp of the joints `jitter` names (the head); the rest holds | arrival: `paused` (the history keeps its frames) |
 | `relaxed` | torque off on every motor, head included; nothing is sent | `hold`: `paused` (the history restarts there) |
@@ -404,6 +409,8 @@ it unchanged:
 {"id": 13, "cmd": "jitter", "pose": {"left_head_pan.pos": 3.2, "left_head_tilt.pos": -11.5}}
 {"id": 14, "cmd": "relax"}
 {"id": 15, "cmd": "hold"}
+{"id": 16, "cmd": "attempt", "task": "put the cube in the bowl", "home": {"left_shoulder_pan.pos": 0.0}}
+{"id": 17, "cmd": "outcome", "result": "very_good"}
 ```
 
 stdin, not a polled file like the policy client's control file: these are events, and two of
@@ -437,6 +444,9 @@ BMH_DAGGER_ACK {"id": 6, "ok": true}
 BMH_DAGGER_ACK {"id": 7, "ok": false, "error": "not aligning"}
 BMH_DAGGER {"phase": "aligning", "policy": "ready", "history": 412, "cursor": 0, "episodes": 3, "hold": {"left_shoulder_pan.pos": 12.3}, "align": {"diff": {"left_shoulder_pan.pos": -3.2}, "aligned": false, "leader_age_ms": 14, "assist": "off"}, "take": {"frames": 0}}
 BMH_DAGGER {"phase": "settling", "policy": "ready", "history": 413, "cursor": 0, "episodes": 3, "take": {"frames": 0, "record_in_s": 2.35}}
+BMH_DAGGER {"phase": "attempting", "policy": "ready", "history": 131, "cursor": 0, "episodes": 3, "attempt": {"id": "7c1e9a04-2", "frames": 130, "seconds": 4.52}}
+BMH_DAGGER {"phase": "judging", "policy": "ready", "history": 413, "cursor": 0, "episodes": 3, "attempt": {"id": "7c1e9a04-2", "frames": 412, "seconds": 13.9, "ended": "pause"}}
+BMH_DAGGER {"phase": "paused", "policy": "ready", "history": 413, "cursor": 0, "episodes": 4, "hold": {"left_shoulder_pan.pos": 12.3}, "last_attempt": {"id": "7c1e9a04-2", "result": "very_good", "episode": 3, "frames": 412}}
 BMH_TARGET {...}   as bmh-policy-client, logged by the reused inference worker
 BMH_LOOP {...}     as bmh-policy-client
 ERROR <message>    then exit 1
@@ -446,7 +456,39 @@ ERROR <message>    then exit 1
 once on every phase change. `policy` is `none | connecting | ready | error` (the reason of an
 error is in the `BMH_TARGET` line). `hold` is present while `paused` and `aligning`, `align` while
 `aligning`, `take` from `aligning` to `saving` (with `record_in_s`, the seconds until the first
-frame is written, while `settling`). Values are rounded to 2 decimals.
+frame is written, while `settling`). `attempt` takes the place of `take` from `attempting` to
+the `saving` of an attempt, and `last_attempt` is present from the first judged attempt on (see
+"Practice attempts"). New keys are appended after `take`, so the order of the older ones never
+changes. Values are rounded to 2 decimals.
+
+**Practice attempts.** `attempt` (while `paused` or `stepping`, with a policy set) lets the
+policy drive one attempt. With `home` (a pose like the `home` command's) the robot first ramps
+there (`homing`, no `attempt` object yet) and the attempt starts on arrival; `pause` during that
+ramp cancels it. While `attempting`, every policy tick writes one frame: the observation taken
+just before the tick's action goes out, and that action, with the attempt's `task`; the frames
+have the features of a take. Nothing is written while the first chunk is on its way. `pause`, a
+policy error or `dataset.episode_time_s` stops the policy (`judging`): the robot holds the last
+action sent, the frames stay pending. `outcome` (while `attempting` or `judging`; while
+`attempting` it stops the policy first) judges it: `very_good` saves it as an episode, `failure`,
+`success` and `discard` drop the frames; both go through `saving` like a take. `finish` while
+`judging` drops the frames; `finish` right after `outcome` still saves.
+
+- `attempt` in the status: `id`, `frames` written so far, `seconds` since the policy was resumed
+  for it (frozen when it stops), and `ended` once `judging`: `pause`, `policy_error` or
+  `time_limit` (absent when `outcome` itself stopped it).
+- `attempt.id` is the session id (8 hex characters, drawn at start) plus `-` plus a running
+  number (`7c1e9a04-1`, `7c1e9a04-2`, ...), only `[a-z0-9-]`. A cancelled `home` ramp uses none.
+- `last_attempt`: `id`, `result`, `episode` (the episode index in the staging dataset for a saved
+  `very_good`, else `null`, also for a `very_good` with no frame) and `frames`. A `discard` is
+  reported too. It stays until the next attempt is judged.
+- Refusals: `attempt` outside `paused` / `stepping` is `not paused`, without a policy
+  `no policy set`; `outcome` without an attempt is `no attempt to judge`; `policy` during an
+  attempt (also `judging` and its `saving`) is `not during an attempt`; in a session without a
+  leader `align` and `assist` are `this session has no leader`.
+
+Frames are written at the policy's tick rate (30 Hz at `speed_pct` 100) and stored at
+`dataset.fps`. An older `bmh-dagger` answers `attempt` and `outcome` with `unknown cmd` and
+needs `teleop`.
 
 **How a take starts.** The reference for the alignment is the pose the follower was last
 *commanded*, not the pose it measures: a gripper squeezing an object never reaches its goal, and
@@ -461,7 +503,8 @@ has been silent for more than 0.5 s (`SONetworkLeader.last_message_age_s`; `get_
 keeps returning the cached pose).
 
 **How a session ends.** `finish`, stdin EOF, SIGTERM / SIGINT and any error take the same path:
-an unsaved take is discarded, the dataset is finalized, robot and leader are disconnected. An
+an unsaved take or unjudged attempt is discarded, the dataset is finalized, robot and leader are
+disconnected. An
 error (for example a servo that drops off the bus) then prints `ERROR ...` and exits 1, so the
 episodes saved before it survive.
 

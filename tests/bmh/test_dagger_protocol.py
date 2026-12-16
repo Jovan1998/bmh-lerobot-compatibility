@@ -11,6 +11,7 @@ from bmh.dagger.protocol import (
     STATUS_PREFIX,
     Align,
     Assist,
+    Attempt,
     Cancel,
     Discard,
     Eof,
@@ -19,6 +20,7 @@ from bmh.dagger.protocol import (
     Home,
     Invalid,
     Jitter,
+    Outcome,
     Pause,
     Policy,
     Record,
@@ -29,6 +31,8 @@ from bmh.dagger.protocol import (
     Step,
     format_ack,
     format_align,
+    format_attempt,
+    format_last_attempt,
     format_status,
     parse_command,
     parse_line,
@@ -107,6 +111,19 @@ def test_assist():
     assert parse_command(_line(id=12, cmd="assist")) == Assist(12, False, 10)
 
 
+def test_attempt_with_and_without_home():
+    assert parse_command(_line(id=16, cmd="attempt", task=" fold ")) == Attempt(16, "fold", None)
+    assert parse_command(_line(id=16, cmd="attempt", task="fold", home=None)) == Attempt(16, "fold", None)
+    assert parse_command(
+        _line(id=16, cmd="attempt", task="fold", home={"left_shoulder_pan.pos": 0, "g": 2.5})
+    ) == Attempt(16, "fold", {"left_shoulder_pan.pos": 0.0, "g": 2.5})
+
+
+@pytest.mark.parametrize("result", ["failure", "success", "very_good", "discard"])
+def test_outcome(result):
+    assert parse_command(_line(id=17, cmd="outcome", result=result)) == Outcome(17, result)
+
+
 # --------------------------------------------------------------------------- reject
 
 
@@ -154,6 +171,14 @@ def test_assist():
             _line(id=1, cmd="policy", policy_host="h", policy_port=1, lang_instruction="x", api_token=5),
             "'api_token' must be a string",
         ),
+        (_line(id=1, cmd="attempt"), "'task' must be a non-empty string"),
+        (_line(id=1, cmd="attempt", task=" "), "'task' must be a non-empty string"),
+        (_line(id=1, cmd="attempt", task="t", home={}), "'home' must be a non-empty object"),
+        (_line(id=1, cmd="attempt", task="t", home=[1.0]), "'home' must be a non-empty object"),
+        (_line(id=1, cmd="attempt", task="t", home={"j": "1"}), "'home' position for 'j' must be a finite"),
+        (_line(id=1, cmd="outcome"), "'result' must be one of 'failure', 'success', 'very_good', 'discard'"),
+        (_line(id=1, cmd="outcome", result="great"), "'result' must be one of .*got 'great'"),
+        (_line(id=1, cmd="outcome", result="VERY_GOOD"), "'result' must be one of"),
     ],
 )
 def test_rejections_name_the_problem(line, match):
@@ -229,6 +254,59 @@ def test_status_line_with_hold_align_and_take_in_fixed_order():
 def test_status_line_while_settling_says_when_the_recording_starts():
     line = format_status("settling", "ready", 412, 0, 3, take_frames=0, record_in_s=2.3456)
     assert _payload(line, STATUS_PREFIX)["take"] == {"frames": 0, "record_in_s": 2.35}
+
+
+def test_attempt_objects():
+    assert format_attempt("7c1e9a04-2", 130, 4.5249) == {"id": "7c1e9a04-2", "frames": 130, "seconds": 4.52}
+    assert format_attempt("7c1e9a04-2", 412, 13.9, "pause") == {
+        "id": "7c1e9a04-2",
+        "frames": 412,
+        "seconds": 13.9,
+        "ended": "pause",
+    }
+    assert format_last_attempt("7c1e9a04-2", "very_good", 3, 412) == {
+        "id": "7c1e9a04-2",
+        "result": "very_good",
+        "episode": 3,
+        "frames": 412,
+    }
+    assert format_last_attempt("7c1e9a04-3", "discard", None, 20)["episode"] is None
+
+
+def test_status_line_appends_attempt_and_last_attempt_after_take():
+    line = format_status(
+        "judging",
+        "ready",
+        413,
+        0,
+        3,
+        hold={"j": 1.0},
+        take_frames=0,
+        attempt=format_attempt("7c1e9a04-3", 412, 13.9, "time_limit"),
+        last_attempt=format_last_attempt("7c1e9a04-2", "success", None, 300),
+    )
+    payload = _payload(line, STATUS_PREFIX)
+    assert list(payload) == [
+        "phase",
+        "policy",
+        "history",
+        "cursor",
+        "episodes",
+        "hold",
+        "take",
+        "attempt",
+        "last_attempt",
+    ]
+    assert list(payload["attempt"]) == ["id", "frames", "seconds", "ended"]
+    assert payload["last_attempt"] == {
+        "id": "7c1e9a04-2",
+        "result": "success",
+        "episode": None,
+        "frames": 300,
+    }
+    assert '"episode": null' in line
+    # Without them the line is what an older app has always parsed.
+    assert "attempt" not in format_status("paused", "ready", 1, 0, 0)
 
 
 # --------------------------------------------------------------------------- stdin
