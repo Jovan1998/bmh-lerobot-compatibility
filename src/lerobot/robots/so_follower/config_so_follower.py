@@ -55,6 +55,20 @@ class SOFollowerConfig:
     # failure, so the steady-state read cost is unchanged.
     num_read_retries: int = 2
 
+    # BMH: when the immediate retries did not help, the position read keeps trying with growing
+    # pauses (10 ms, 20 ms, ...) until this many seconds have passed, and only then fails. A servo
+    # that glitches under peak load answers again within a fraction of a second, and the servos hold
+    # their last goal meanwhile. 0 gives up right after the immediate retries, as upstream does.
+    read_retry_window_s: float = 0.5
+
+    # BMH: flight recorder (`bus_health.py`). Voltage and current of every motor are sampled
+    # `telemetry_hz` times per second into a buffer of `telemetry_window_s` seconds. The buffer is
+    # written to the log only when a read had to be retried; apart from that there is one summary
+    # line per `telemetry_summary_s`. `telemetry_hz: 0` turns the recorder off.
+    telemetry_hz: float = 3.0
+    telemetry_window_s: float = 10.0
+    telemetry_summary_s: float = 300.0
+
 
 @RobotConfig.register_subclass("so101_follower")
 @RobotConfig.register_subclass("so100_follower")

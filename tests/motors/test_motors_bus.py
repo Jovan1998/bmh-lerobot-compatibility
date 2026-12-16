@@ -392,6 +392,19 @@ def test_torque_on_goes_to_the_motors_asked(bus):
     assert bus._bus.torques == [([1, 3], True, 0)]
 
 
+def test_the_bus_remembers_what_each_motor_was_told_about_its_torque(bus):
+    """BMH: a servo that lost power has its torque off although it was told to hold."""
+    assert bus.torque_commanded == {}
+
+    bus.enable_torque()
+    assert bus.torque_commanded == {1: True, 2: True, 3: True}
+
+    bus._bus.absent.add(3)  # never got the command: what it was told before still stands
+    with pytest.raises(ConnectionError):
+        bus.disable_torque()
+    assert bus.torque_commanded == {1: False, 2: False, 3: True}
+
+
 @pytest.mark.parametrize(
     "access",
     [lambda bus: bus.disable_torque(), lambda bus: bus.set_baudrate(57_600), lambda bus: bus.ping(1)],

@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import json
+import time
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
@@ -196,25 +197,92 @@ def test_observation_keys_match_features_with_mock_camera(follower):
     assert "wrist" in obs and "wrist_depth" not in obs
 
 
-def test_get_observation_uses_read_retries(follower):
-    # Feetech buses can intermittently fail a sync_read; the follower should forward the configured
-    # retry count so transient failures don't abort the control loop (see #3131).
-    follower.config.num_read_retries = 7
-    follower.connect()
-    follower.get_observation()
+def _fail_position_reads(bus, times: int) -> None:
+    """The next `times` position reads fail; every other read answers as before."""
+    answer = bus.sync_read.return_value
+    left = [times]
 
-    follower.bus.sync_read.assert_called_once_with("Present_Position", num_retry=7)
+    def _sync_read(data_name, *_args, **_kwargs):
+        if data_name == "Present_Position" and left[0] > 0:
+            left[0] -= 1
+            raise ConnectionError("Failed to sync read 'Present_Position'. motor 6: Parsing error")
+        return answer
+
+    bus.sync_read.side_effect = _sync_read
 
 
-def test_send_action_uses_read_retries(follower):
-    follower.config.max_relative_target = 10.0
-    follower.config.num_read_retries = 7
-    follower.connect()
+def _position_reads(bus) -> int:
+    return sum(call.args[0] == "Present_Position" for call in bus.sync_read.call_args_list)
 
-    action = {f"{motor}.pos": value * 10 for value, motor in enumerate(follower.bus.motors, 1)}
-    follower.send_action(action)
 
-    follower.bus.sync_read.assert_called_once_with("Present_Position", num_retry=7)
+def test_get_observation_uses_read_retries(tmp_path):
+    # Feetech buses can intermittently fail a sync_read; the follower retries as often as configured
+    # so transient failures don't abort the control loop (see #3131). BMH: the retries happen in
+    # `BusHealth`, one bus call each, so that a glitch leaves a trace in the log.
+    with _patched_follower(tmp_path, num_read_retries=7, read_retry_window_s=0) as follower:
+        follower.connect()
+        _fail_position_reads(follower.bus, 7)
+
+        obs = follower.get_observation()
+
+        assert obs == {f"{motor}.pos": idx for idx, motor in enumerate(follower.bus.motors, 1)}
+        assert _position_reads(follower.bus) == 8
+
+
+def test_get_observation_gives_up_after_the_read_retries(tmp_path):
+    with _patched_follower(tmp_path, num_read_retries=7, read_retry_window_s=0) as follower:
+        follower.connect()
+        _fail_position_reads(follower.bus, 8)
+
+        with pytest.raises(ConnectionError, match="read failed 8 times"):
+            follower.get_observation()
+
+
+def test_send_action_uses_read_retries(tmp_path):
+    with _patched_follower(
+        tmp_path, max_relative_target=10.0, num_read_retries=7, read_retry_window_s=0
+    ) as follower:
+        follower.connect()
+        _fail_position_reads(follower.bus, 7)
+
+        action = {f"{motor}.pos": value * 10 for value, motor in enumerate(follower.bus.motors, 1)}
+        follower.send_action(action)
+
+        assert _position_reads(follower.bus) == 8
+        follower.bus.sync_write.assert_called_once()
+
+
+def test_the_flight_recorder_samples_from_both_calls_of_a_tick(tmp_path):
+    # BMH: an arm that only holds a pose is never read, so `send_action` feeds the recorder too.
+    with _patched_follower(tmp_path, telemetry_hz=1000.0) as follower:
+        follower.connect()
+        action = {f"{motor}.pos": 0.0 for motor in follower.bus.motors}
+
+        time.sleep(0.005)
+        follower.send_action(action)
+        assert [call.args[0] for call in follower.bus.sync_read.call_args_list] == [
+            "Present_Voltage",
+            "Present_Current",
+            "Present_Temperature",
+        ]
+
+        time.sleep(0.005)
+        follower.get_observation()
+        assert [call.args[0] for call in follower.bus.sync_read.call_args_list[3:]] == [
+            "Present_Position",
+            "Present_Voltage",
+            "Present_Current",
+        ]
+
+
+def test_the_flight_recorder_can_be_turned_off(tmp_path):
+    with _patched_follower(tmp_path, telemetry_hz=0) as follower:
+        follower.connect()
+        time.sleep(0.005)
+        follower.get_observation()
+        follower.send_action({f"{motor}.pos": 0.0 for motor in follower.bus.motors})
+
+        assert [call.args[0] for call in follower.bus.sync_read.call_args_list] == ["Present_Position"]
 
 
 def test_send_action(follower):

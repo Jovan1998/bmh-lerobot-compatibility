@@ -25,6 +25,7 @@ from lerobot.utils.decorators import check_if_already_connected, check_if_not_co
 
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
+from .bus_health import BusHealth
 from .config_so_follower import SOFollowerRobotConfig
 
 logger = logging.getLogger(__name__)
@@ -92,6 +93,16 @@ class SOFollower(Robot):
             calibration=self.calibration,
         )
         self.cameras = make_cameras_from_configs(config.cameras)
+        # BMH: reads the positions through a short bus glitch and keeps the flight recorder.
+        self._health = BusHealth(
+            self.bus,
+            config.id or self.name,
+            immediate_retries=config.num_read_retries,
+            retry_window_s=config.read_retry_window_s,
+            telemetry_hz=config.telemetry_hz,
+            telemetry_window_s=config.telemetry_window_s,
+            telemetry_summary_s=config.telemetry_summary_s,
+        )
 
     @property
     def _motors_ft(self) -> dict[str, type]:
@@ -147,6 +158,7 @@ class SOFollower(Robot):
         connect_cameras(self.cameras)
 
         self.configure()
+        self._health.start()
         logger.info(f"{self} connected.")
 
     @property
@@ -188,10 +200,11 @@ class SOFollower(Robot):
     def get_observation(self) -> RobotObservation:
         # Read arm position
         start = time.perf_counter()
-        obs_dict = self.bus.sync_read("Present_Position", num_retry=self.config.num_read_retries)
+        obs_dict = self._health.read_positions()
         obs_dict = {f"{motor}.pos": val for motor, val in obs_dict.items()}
         dt_ms = (time.perf_counter() - start) * 1e3
         logger.debug(f"{self} read state: {dt_ms:.1f}ms")
+        self._health.sample()
 
         # Capture images from cameras
         for cam_key, cam in self.cameras.items():
@@ -229,16 +242,19 @@ class SOFollower(Robot):
         # Cap goal position when too far away from present position.
         # /!\ Slower fps expected due to reading from the follower.
         if self.config.max_relative_target is not None:
-            present_pos = self.bus.sync_read("Present_Position", num_retry=self.config.num_read_retries)
+            present_pos = self._health.read_positions()
             goal_present_pos = {key: (g_pos, present_pos[key]) for key, g_pos in goal_pos.items()}
             goal_pos = ensure_safe_goal_position(goal_present_pos, self.config.max_relative_target)
 
         # Send goal position to the arm
         self.bus.sync_write("Goal_Position", goal_pos)
+        # BMH: also here, so that an arm which only holds a pose (nothing reads it) is recorded.
+        self._health.sample()
         return {f"{motor}.pos": val for motor, val in goal_pos.items()}
 
     @check_if_not_connected
     def disconnect(self):
+        self._health.close()
         self.bus.disconnect(self.config.disable_torque_on_disconnect)
         for cam in self.cameras.values():
             cam.disconnect()
