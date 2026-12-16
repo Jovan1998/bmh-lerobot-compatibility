@@ -22,12 +22,44 @@
 import contextlib
 from typing import Any
 
+import msgpack
 import msgpack_numpy as mnp
+import numpy as np
 import zmq
 
 from .json_utils import to_json_serializable
 from .policy_base import BasePolicy
 from .types import ModalityConfig
+
+
+def refuse_object_array(obj: dict) -> None:
+    """BMH: raise ``ValueError`` unless the msgpack-numpy array map ``obj`` has a plain dtype.
+
+    ``msgpack_numpy.decode`` passes an array of kind ``b"O"`` to ``pickle.loads`` (code chosen
+    by the sender runs) and builds pointer arrays from any other object dtype. Replies come over
+    plain TCP, so a manipulated pod or connection must not reach either path. Valid replies carry
+    only float32 actions. The dtype is resolved the way ``msgpack_numpy.decode`` resolves it, so a
+    structured type with an object field is refused too, and so is a type that does not resolve.
+    Same rule as the platform runners' ``bmh_runner_common.wire``.
+    """
+    if obj.get(b"kind") == b"O":
+        raise ValueError("refused: object array")
+    try:
+        descr = obj[b"type"]
+        if obj[b"nd"] is True and obj.get(b"kind") == b"V":
+            descr = [tuple(t.decode() if isinstance(t, bytes) else t for t in d) for d in descr]
+        dtype = _unpack_dtype(descr)
+    except Exception as exc:  # noqa: BLE001 — any unreadable type is refused
+        raise ValueError("refused: unreadable array type") from exc
+    if dtype.hasobject:
+        raise ValueError(f"refused: array of object type {dtype}")
+
+
+def _unpack_dtype(descr: Any) -> np.dtype:
+    # Same recursion as `msgpack_numpy._unpack_dtype`: (name, type, *shape) fields.
+    if isinstance(descr, (list, tuple)):
+        descr = [(field[0], _unpack_dtype(field[1])) + tuple(field[2:]) for field in descr]
+    return np.dtype(descr)
 
 
 class MsgSerializer:
@@ -37,7 +69,16 @@ class MsgSerializer:
 
     @staticmethod
     def from_bytes(data: bytes) -> Any:
-        return mnp.unpackb(data, object_hook=MsgSerializer._decode_custom, raw=False)
+        # BMH: plain msgpack with our own hook instead of `mnp.unpackb`, so every array map is
+        # checked by `refuse_object_array` before msgpack-numpy's decoder sees it.
+        return msgpack.unpackb(data, object_hook=MsgSerializer._safe_decode, raw=False)
+
+    @staticmethod
+    def _safe_decode(obj: dict) -> Any:
+        """BMH: what `mnp.unpackb(..., object_hook=_decode_custom)` did, minus object arrays."""
+        if b"nd" in obj:
+            refuse_object_array(obj)
+        return mnp.decode(obj, chain=MsgSerializer._decode_custom)
 
     @staticmethod
     def _encode_custom(obj):
