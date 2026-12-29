@@ -511,13 +511,16 @@ before the servos. The wire format is the platform's `bmh-runner-common/PROTOCOL
 - A second socket (`bmh/dagger/correction_channel.py`, its own thread) asks the pod for
   `correction_status` of the current instruction every second, sends each `outcome` as the
   attempt's verdict (`correction_attempt_end`, with the loop settings the attempt started
-  with) and `finish` with an open attempt as `discard`. The policy requests stay on the
+  with and the seq of the plan adopted last) and an attempt that is still open when the session
+  ends, by `finish` or an error, as `discard`. A verdict without an answer is sent again with
+  every poll until the pod answers or the policy server changes. The policy requests stay on the
   inference worker: inside an attempt each one carries a `correction` block (attempt id,
   mode, policy ticks so far, the applied offset and its target, the last command sent), and
   the chunk brings the pod's one or two target offsets in its `info`
-  (`bmh/dagger/correction_link.py`, `CorrectionAdapter` / `CorrectionClient`). No block goes
-  out before the pod answered `correction_status`, so a pod from before BMHAPP-32 (`unknown
-  endpoint`) never sees one.
+  (`bmh/dagger/correction_link.py`, `CorrectionAdapter` / `CorrectionClient`). Whether an
+  attempt's requests carry blocks is decided when it starts: only if this server has answered
+  `correction_status` with a correction, so a pod from before BMHAPP-32 (`unknown endpoint`)
+  never sees one. A poll without an answer during the attempt changes nothing.
 - The robot plays the chunk exactly as without a correction (cut, stale drop, crossfade,
   look-ahead, smoothing) and adds the offset last (`bmh/policy_client/correction.py`). On the
   tick a chunk is swapped in, its plan is adopted: point k of n is due `k * refetch_after / n`
@@ -533,12 +536,15 @@ before the servos. The wire format is the platform's `bmh-runner-common/PROTOCOL
   The pod accepts a higher bound, a higher step and 1 → 2 points and keeps what it learned;
   a lower value or 2 → 1 needs `"reset": true`, which deletes the prompt's correction. A
   refusal arrives asynchronously as `correction.refused` in the status, until the next
-  `correction` command or attempt.
+  `correction` command or attempt; so does a change the pod did not confirm (it is not repeated).
 - `correction` in the status: the pod's `state` (`unavailable`, `loading`, `ready`,
-  `learning`, `read_only`), `unsupported`, `unreachable` (with `error`) or `null` before the
-  first answer; `writable`, `attempts`, `updates`, `buffer_rows`, `last_learning`, `points`,
-  `bound`, `step` and `loop` from the pod; `applied_max` (largest applied offset of the current
-  or last attempt), `at_limit_pct` (share of its policy ticks with a joint's offset within 5 %
+  `learning`, `read_only`), `unsupported`, `unreachable` (with `error`; the other fields keep
+  the pod's last answer) or `null` before the first answer for the current instruction;
+  `writable`, `attempts` (every stored attempt), `learned_attempts` (how many the policy in use
+  learned from; it stays put during `evaluate` attempts), `updates`, `buffer_rows`,
+  `last_learning`, `points`, `bound`, `step`, `loop` and `storage_error` (the pod cannot read or
+  write its storage and keeps trying) from the pod; `applied_max` (largest applied offset of
+  the current or last attempt), `at_limit_pct` (share of its policy ticks with a joint's offset within 5 %
   of the bound) and `seq` (the pod's seq of the plan adopted last). Refused commands:
   `correction` outside `paused` is `not paused`, without a correction
   `correction unavailable on this server`.

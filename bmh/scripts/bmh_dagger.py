@@ -194,7 +194,7 @@ TORQUE_LIMIT_PER_PCT = 10
 # Reserved observation key of the correction block (`bmh.dagger.correction_link.CORRECTION_KEY`;
 # repeated here so this module imports nothing heavy at load time).
 CORRECTION_KEY = "__bmh_correction__"
-# Correction states in which no block is sent and no correction is offered
+# Correction states in which no practice or evaluate attempt starts
 # (`bmh.dagger.correction_channel.OFF_STATES`).
 CORRECTION_OFF_STATES = frozenset({None, "unreachable", "unsupported", "unavailable"})
 # An applied offset this close to the pod's bound counts as "at its limit".
@@ -345,6 +345,11 @@ class _Attempt:
     policy_ticks: int = 0
     at_limit_ticks: int = 0
     applied_max: float = 0.0
+    # Its requests carry the correction block. Decided when it starts: a status poll that gets
+    # no answer must not switch the correction off for a part of the attempt.
+    corrected: bool = False
+    # The pod's seq of the plan adopted last, kept when it stops driving (0 for none).
+    seq: int = 0
 
 
 def _loop_of(settings: LoopSettings) -> dict[str, int]:
@@ -558,10 +563,7 @@ class DaggerSession:
             self._finish = True
         if self._finish:
             self._release_assist()
-            attempt = self._attempt
-            if attempt is not None and attempt.result is None and self._channel is not None:
-                # Never judged: the pod drops its rows.
-                self._channel.attempt_end(attempt.id, "discard", attempt.loop)
+            self.abandon_attempt()
             if self.phase == "saving":
                 # Save was pressed just before the end: the take must not be lost to it.
                 self._finish_take()
@@ -605,6 +607,17 @@ class DaggerSession:
             self._release_assist()
         self._emit_status(now)
         return True
+
+    def abandon_attempt(self) -> None:
+        """The session ends (finished, or an error): the pod drops the rows of an unjudged attempt.
+
+        Without it the pod would hold the attempt open and refuse to change its settings.
+        """
+        attempt = self._attempt
+        if attempt is None or attempt.result is not None or self._channel is None:
+            return
+        attempt.result = "discard"
+        self._channel.attempt_end(attempt.id, "discard", attempt.loop, attempt.seq)
 
     # ---------------------------------------------------------------- commands
 
@@ -681,9 +694,10 @@ class DaggerSession:
             if phase == "attempting":
                 self._end_attempt(now, None)
             if self._attempt is not None:
-                self._attempt.result = cmd.result
+                attempt = self._attempt
+                attempt.result = cmd.result
                 if self._channel is not None:
-                    self._channel.attempt_end(self._attempt.id, cmd.result, self._attempt.loop)
+                    self._channel.attempt_end(attempt.id, cmd.result, attempt.loop, attempt.seq)
             # Saved or dropped on the next tick, the same way as a take.
             self._save_pending = cmd.result == "very_good"
             self.phase = "saving"
@@ -889,7 +903,7 @@ class DaggerSession:
 
     def _correction_block(self, attempt: _Attempt | None) -> dict[str, Any] | None:
         """The request block of the running attempt, or ``None`` (no attempt, no correction)."""
-        if attempt is None or self._channel is None or self._channel.state in CORRECTION_OFF_STATES:
+        if attempt is None or not attempt.corrected:
             return None
         report = self._applier.report()
         return {
@@ -927,6 +941,7 @@ class DaggerSession:
             t0=now,
             mode=cmd.mode,
             loop=_loop_of(self._runner.settings),
+            corrected=self._channel is not None and self._channel.offered,
         )
         self._correction_attempt = self._attempt
         # The offset starts at zero; only a chunk requested from here brings a plan.
@@ -945,6 +960,8 @@ class DaggerSession:
         here moves nothing; the next attempt starts at zero and glides up.
         """
         self._runner.suspend()
+        if self._attempt is not None:
+            self._attempt.seq = self._applier.seq
         self._applier.reset()
         if self._attempt is not None:
             self._attempt.seconds = now - self._attempt.t0
@@ -1281,6 +1298,7 @@ def run_session(
     error: BaseException | None = None
     runner: PolicyRunner | None = None
     channel: CorrectionChannel | None = None
+    session: DaggerSession | None = None
     try:
         dataset = open_dataset(cfg.dataset, robot)
         with VideoEncodingManager(dataset):
@@ -1341,6 +1359,8 @@ def run_session(
             except (Exception, SystemExit) as e:
                 logger.exception("session failed")
                 error = e
+                if session is not None:
+                    session.abandon_attempt()  # sent by `channel.close()` below
             finally:
                 recorder.discard()
         logger.info("Dataset finalized: %d episode(s) saved.", dataset.num_episodes)

@@ -1689,6 +1689,7 @@ def _run(
     leader: _Leader | None = None,
     with_leader: bool = True,
     pace_s: float = 0.0,
+    correction_connect=lambda endpoint, timeout_ms: _OldPod(),
 ):
     stream = _Stream()
     script = _Script(stream, steps, pace_s)
@@ -1702,7 +1703,7 @@ def _run(
         emit=lines.append,
         stop_requested=lambda: stop_after is not None and script.ticks >= stop_after,
         policy_connect=lambda target: SimpleNamespace(close=lambda: None),
-        correction_connect=lambda endpoint, timeout_ms: _OldPod(),
+        correction_connect=correction_connect,
         clock=script.clock,
         sleep=script.sleep,
     )
@@ -1801,6 +1802,37 @@ def test_a_hardware_error_while_the_assist_pulls_releases_the_leader(tmp_path):
     assert leader.feedback[-1] == ("release",) and leader.disconnected == 1
 
 
+def test_a_hardware_error_during_an_attempt_closes_it_on_the_pod(tmp_path, monkeypatch):
+    from bmh.scripts.bmh_policy_client import BiSoBimanualAdapter
+
+    monkeypatch.setattr(
+        BiSoBimanualAdapter, "get_action", lambda self, obs: [_pose(200.0 + i) for i in range(16)]
+    )
+    calls: list[tuple[str, dict]] = []
+
+    class _Pod(_OldPod):
+        def call_endpoint(self, endpoint, data=None, requires_input=True):
+            calls.append((endpoint, data))
+            return {"v": 1, "state": "ready", "attempts": 0}
+
+    steps = {
+        3: _cmd(1, "policy", policy_host="h", policy_port=5555, lang_instruction=TASK),
+        12: _cmd(2, "attempt", task=TASK),
+    }
+    code, lines, _, meta = _run(
+        tmp_path,
+        _Robot(fail_on_send=60),
+        steps,
+        with_leader=False,
+        pace_s=0.002,
+        correction_connect=lambda endpoint, timeout_ms: _Pod(),
+    )
+    assert code == 1 and lines[-1].startswith("ERROR ConnectionError")
+    ends = [data for name, data in calls if name == "correction_attempt_end"]
+    assert [end["outcome"] for end in ends] == ["discard"]
+    assert meta.total_episodes == 0
+
+
 def test_relax_and_hold_reach_both_buses(tmp_path):
     robot = _Robot()
     steps = {5: _cmd(1, "relax"), 10: _cmd(2, "hold"), 15: None}
@@ -1852,12 +1884,19 @@ class _FakeChannel:
         self.configs: list[tuple] = []
         self.cleared = 0
         self.refused: str | None = None
+        self._offered = False
+
+    @property
+    def offered(self) -> bool:
+        """Like the channel's: stays true once this server has answered with a correction."""
+        self._offered = self._offered or self.state in ("loading", "ready", "learning", "read_only")
+        return self._offered
 
     def set_endpoint(self, host, port, token, prompt) -> None:
         self.endpoints.append((host, port, token, prompt))
 
-    def attempt_end(self, attempt_id, outcome, loop) -> None:
-        self.ends.append((attempt_id, outcome, loop))
+    def attempt_end(self, attempt_id, outcome, loop, seq) -> None:
+        self.ends.append((attempt_id, outcome, loop, seq))
 
     def configure(self, points, bound, step, reset) -> None:
         self.configs.append((points, bound, step, reset))
@@ -2028,7 +2067,9 @@ def test_the_outcome_and_a_finish_mid_attempt_reach_the_pod(tmp_path):
     rig = _correction_rig(tmp_path)
     assert rig.do("policy", policy_host="pod", policy_port=5555, lang_instruction=TASK, api_token="t")["ok"]
     assert rig.channel.endpoints == [("pod", 5555, "t", TASK)]
-    rig.attempt(4, mode="practice")
+    rig.attempt(1, mode="practice")
+    rig.runner.swap(_plan(6, {PAN: 1.0}))
+    rig.tick(3)
     rig.do("pause")
     rig.do("outcome", result="very_good")
     loop = {
@@ -2039,12 +2080,36 @@ def test_the_outcome_and_a_finish_mid_attempt_reach_the_pod(tmp_path):
         "lookaheadFrames": 0,
         "smoothingPct": 0,
     }
-    assert rig.channel.ends == [(ATTEMPT_1, "very_good", loop)]
+    # With the seq of the plan adopted last, although the pause has reset the applier.
+    assert rig.channel.ends == [(ATTEMPT_1, "very_good", loop, 6)]
     rig.tick()
     rig.attempt(2, mode="baseline")
     rig.cmd("finish")
     assert rig.tick() is False
-    assert rig.channel.ends[-1] == ("5e5510a1-2", "discard", loop)
+    assert rig.channel.ends[1:] == [("5e5510a1-2", "discard", loop, 0)]
+
+
+@pytest.mark.parametrize("mode", ["baseline", "practice", "evaluate"])
+def test_a_missed_status_poll_does_not_interrupt_the_correction(tmp_path, mode):
+    rig = _correction_rig(tmp_path)
+    rig.attempt(1, mode=mode)
+    rig.runner.swap(_plan(4, {PAN: 1.0}))
+    rig.tick(3)
+    rig.runner.requests.clear()
+    rig.channel.state = "unreachable"
+    rig.tick(3)
+    blocks = [o["__bmh_correction__"] for o in rig.runner.requests]
+    assert len(blocks) == 3 and all(b["seq"] == 4 and b["mode"] == mode for b in blocks)
+    # The next baseline attempt is still the pod's to store; the others wait for an answer.
+    rig.do("pause")
+    rig.do("outcome", result="failure")
+    rig.tick()
+    rig.runner.requests.clear()
+    if mode != "baseline":
+        assert rig.do("attempt", task=TASK, mode=mode)["error"] == "correction unavailable on this server"
+        return
+    rig.attempt(2)
+    assert all("__bmh_correction__" in o for o in rig.runner.requests) and rig.runner.requests
 
 
 @pytest.mark.parametrize(

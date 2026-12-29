@@ -91,7 +91,7 @@ def test_the_state_is_unknown_until_the_first_answer(channel_factory):
 def test_jobs_run_in_order_and_polling_continues(channel_factory):
     channel, factory = channel_factory(poll_s=10.0)
     channel.set_endpoint("pod", 5555, "tok", "p")
-    channel.attempt_end("s-1", "success", {"refetchAfter": 10})
+    channel.attempt_end("s-1", "success", {"refetchAfter": 10}, 41)
     channel.configure(2, 6.0, 1.0, False)
 
     def names() -> list[str]:
@@ -102,7 +102,7 @@ def test_jobs_run_in_order_and_polling_continues(channel_factory):
     _wait(lambda: "correction_status" in names()[names().index("correction_configure") :])
     assert names().index("correction_attempt_end") < names().index("correction_configure")
     end = next(e for e in factory.log if e[1] == "correction_attempt_end")
-    assert end[2] == {"attempt_id": "s-1", "outcome": "success", "loop": {"refetchAfter": 10}}
+    assert end[2] == {"attempt_id": "s-1", "outcome": "success", "loop": {"refetchAfter": 10}, "seq": 41}
     configure = next(e for e in factory.log if e[1] == "correction_configure")
     assert configure[2] == {"prompt": "p", "points": 2, "bound": 6.0, "step": 1.0, "reset": False}
     assert len(factory.clients) == 1  # one client for every call
@@ -114,7 +114,8 @@ def test_an_unknown_endpoint_means_unsupported_and_stops_polling(channel_factory
     channel.set_endpoint("old", 5555, "", "p")
     _wait(lambda: channel.state == "unsupported")
     calls = len(factory.log)
-    channel.attempt_end("s-1", "discard", None)  # nothing goes to an old pod
+    assert not channel.offered
+    channel.attempt_end("s-1", "discard", None, 0)  # nothing goes to an old pod
     time.sleep(0.3)
     assert len(factory.log) == calls == 1
 
@@ -166,7 +167,79 @@ def test_close_runs_a_queued_attempt_end_first():
     factory = _Factory()
     channel = CorrectionChannel(make_client=factory, poll_s=10.0)
     channel.set_endpoint("pod", 5555, "tok", "p")
-    channel.attempt_end("s-9", "discard", None)
+    channel.attempt_end("s-9", "discard", None, 0)
     channel.close()
     assert any(e[1] == "correction_attempt_end" for e in factory.log)
     assert factory.clients[0].closed_on == "bmh-dagger-correction"
+
+
+def _ends(factory) -> list[str]:
+    return [data["attempt_id"] for _, name, data, _ in factory.log if name == "correction_attempt_end"]
+
+
+def test_a_verdict_is_repeated_until_the_pod_answers(channel_factory):
+    channel, factory = channel_factory({"correction_attempt_end": zmq.error.Again()})
+    channel.set_endpoint("pod", 5555, "tok", "p")
+    _wait(lambda: channel.state == "ready")
+    channel.attempt_end("s-1", "success", None, 7)
+    _wait(lambda: len(_ends(factory)) >= 3)
+    assert channel.state == "unreachable"
+    channel.attempt_end("s-2", "failure", None, 9)
+    time.sleep(0.15)
+    assert set(_ends(factory)) == {"s-1"}  # the second one waits behind the first
+    factory.script.clear()
+    _wait(lambda: channel.state == "ready" and "s-2" in _ends(factory))
+    sent = _ends(factory)
+    time.sleep(0.2)
+    assert _ends(factory) == sent and sent.count("s-2") == 1  # answered: not sent again
+
+
+def test_a_waiting_verdict_is_dropped_when_the_server_changes(channel_factory):
+    channel, factory = channel_factory({"correction_attempt_end": zmq.error.Again()})
+    channel.set_endpoint("pod", 5555, "tok", "p")
+    channel.attempt_end("s-1", "success", None, 7)
+    _wait(lambda: len(_ends(factory)) >= 1)
+    channel.set_endpoint("other", 5555, "tok", "p")
+    _wait(lambda: channel.state == "ready")
+    time.sleep(0.15)
+    assert all(where == "pod:5555" for where, name, _, _ in factory.log if name == "correction_attempt_end")
+
+
+def test_a_missed_poll_keeps_the_last_status(channel_factory):
+    pod = {**STATUS, "attempts": 137, "points": 2}
+    channel, factory = channel_factory({"correction_status": pod})
+    assert not channel.offered
+    channel.set_endpoint("pod", 5555, "tok", "p")
+    _wait(lambda: channel.state == "ready")
+    factory.script["correction_status"] = zmq.error.Again()
+    _wait(lambda: channel.state == "unreachable")
+    status = channel.snapshot()
+    assert (status["attempts"], status["points"], status["bounds"]) == (137, 2, STATUS["bounds"])
+    assert channel.offered
+    # Another prompt or server: nothing is known about it yet.
+    channel.set_endpoint("pod", 5555, "tok", "another prompt")
+    _wait(lambda: "attempts" not in channel.snapshot())
+    assert channel.offered
+    channel.set_endpoint("pod-2", 5555, "tok", "another prompt")
+    _wait(lambda: not channel.offered)
+
+
+def test_a_configure_without_an_answer_says_so_and_is_not_repeated(channel_factory):
+    channel, factory = channel_factory({"correction_configure": zmq.error.Again()})
+    channel.set_endpoint("pod", 5555, "tok", "p")
+    channel.configure(2, 6.0, 1.0, True)
+    _wait(lambda: channel.snapshot().get("refused"))
+    _wait(lambda: channel.state == "ready")
+    time.sleep(0.15)
+    assert "did not confirm" in channel.snapshot()["refused"]
+    assert sum(name == "correction_configure" for _, name, _, _ in factory.log) == 1
+
+
+def test_close_tries_a_waiting_verdict_once_more():
+    factory = _Factory({"correction_attempt_end": zmq.error.Again()})
+    channel = CorrectionChannel(make_client=factory, poll_s=10.0)
+    channel.set_endpoint("pod", 5555, "tok", "p")
+    channel.attempt_end("s-9", "success", None, 3)
+    _wait(lambda: len(_ends(factory)) == 1)
+    channel.close()
+    assert _ends(factory) == ["s-9", "s-9"]

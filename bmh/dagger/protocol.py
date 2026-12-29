@@ -71,18 +71,21 @@ of leaving a policy running unsupervised.
     BMH_DAGGER {..., "correction": {"state": "learning", "writable": true, "attempts": 12,
                 "updates": 340, "buffer_rows": 5120, "last_learning": {"updates": 84,
                 "seconds": 0.9}, "applied_max": 0.42, "at_limit_pct": 12, "seq": 88,
-                "points": 1, "bound": 5.0, "step": 0.75}}
+                "points": 1, "bound": 5.0, "step": 0.75, "learned_attempts": 11}}
     ERROR <message>
 
 ``correction`` is present once the process has a correction channel (always in
 `bmh-dagger`). Its ``state`` is the pod's (``unavailable``, ``loading``, ``ready``,
 ``learning``, ``read_only``), ``unsupported`` for a pod without corrections, ``unreachable``
-when the pod did not answer, or ``null`` before the first answer. ``applied_max`` is the
+when the pod did not answer (the other fields then keep its last answer), or ``null`` before
+the first answer. ``learned_attempts`` (when the pod reports it) is how many attempts the
+policy in use has learned from; ``attempts`` counts every stored one. ``applied_max`` is the
 largest applied offset of the current or last attempt, ``at_limit_pct`` the share of its
 policy ticks in which a joint's applied offset was within 5 % of the bound, ``seq`` the
 pod's seq of the plan adopted last. ``refused`` (a text) follows a refused ``correction``
-command until the next one or the next attempt; ``loop`` is the loop settings the
-correction's data was learned with.
+command, or one the pod did not confirm, until the next one or the next attempt; ``loop`` is
+the loop settings the correction's data was learned with; ``storage_error`` (a text) says that
+the pod cannot read or write its storage and keeps trying.
 
 These lines are printed, not logged: the process's log goes to stderr, and a log line of
 level ERROR would otherwise look like the final ``ERROR`` line.
@@ -562,8 +565,8 @@ def format_correction(
 ) -> dict[str, object]:
     """The ``correction`` object of a status line from the channel's snapshot and the applier.
 
-    The pod's ``bounds`` are flattened to ``bound`` / ``step``; ``refused`` and ``loop`` only
-    when present.
+    The pod's ``bounds`` are flattened to ``bound`` / ``step``; ``learned_attempts``,
+    ``refused``, ``loop``, ``storage_error`` and ``error`` only when present.
     """
     bounds = pod.get("bounds")
     bounds = bounds if isinstance(bounds, Mapping) else {}
@@ -581,10 +584,14 @@ def format_correction(
         "bound": bounds.get("max"),
         "step": bounds.get("step"),
     }
+    if _is_int(pod.get("learned_attempts")):
+        out["learned_attempts"] = pod["learned_attempts"]
     if pod.get("refused"):
         out["refused"] = pod["refused"]
     if isinstance(pod.get("loop"), Mapping):
         out["loop"] = dict(pod["loop"])  # type: ignore[arg-type]
+    if pod.get("storage_error"):
+        out["storage_error"] = pod["storage_error"]
     if pod.get("error"):
         out["error"] = pod["error"]
     return out

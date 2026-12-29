@@ -425,6 +425,14 @@ def test_the_correction_status_object():
     )
 
 
+def test_the_correction_reports_what_was_learned_and_storage_trouble_when_the_pod_does():
+    pod = {"state": "loading", "learned_attempts": 11, "storage_error": "Storing an attempt failed"}
+    out = format_correction(pod, applied_max=0, at_limit_pct=0, seq=0)
+    assert (out["learned_attempts"], out["storage_error"]) == (11, "Storing an attempt failed")
+    old = format_correction({"state": "ready"}, applied_max=0, at_limit_pct=0, seq=0)
+    assert "learned_attempts" not in old and "storage_error" not in old
+
+
 def test_the_status_line_ends_with_the_correction():
     line = format_status("paused", "ready", 1, 0, 0, correction={"state": None})
     payload = json.loads(line[len(STATUS_PREFIX) :])
